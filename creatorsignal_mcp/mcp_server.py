@@ -14,6 +14,8 @@ from .agent_billing_client import AgentBillingError
 from .client import CreatorSignalApiError, CreatorSignalClient
 
 mcp = FastMCP("creatorsignal-mcp")
+# P2-4: Expose package version (__version__) in MCP initialize `serverInfo.version` instead of mcp SDK version.
+mcp._mcp_server.version = __version__
 
 
 def _make_client() -> CreatorSignalClient:
@@ -128,7 +130,7 @@ def generate_signal_brief(signal_id: str) -> str:
     """Synthesize a Stage-2 gemini-4-neon evidence-grounded brief (40 credits; 0 credits for showcase or cached replay).
 
     Returns audience_demand vs production_fit sponsor cards, peer/comment gaps, reputation polarity summary,
-    and cited next-video hooks grounded strictly in stored primary evidence IDs.
+    and cited next-video hooks grounded strictly in stored primary evidence IDs with inline clickable evidence_urls.
     """
     client = _make_client()
     try:
@@ -139,7 +141,7 @@ def generate_signal_brief(signal_id: str) -> str:
 
 @mcp.tool()
 def claim_free_trial(owner: str = "mcp-agent") -> str:
-    """Mint a 60-credit non-expiring salted-IP free trial key (cs_trial_*) into ~/.creatorsignal/credentials.json."""
+    """Mint a 60-credit non-expiring salted-IP free trial key (cs_trial_*) into ~/.creatorsignal/credentials.json (0 credits)."""
     client = _make_client()
     try:
         return _dumps(client.claim_free_trial(owner=owner))
@@ -153,7 +155,7 @@ def create_payment_link(
     open_browser: StrictBool = True,
     wait_seconds: StrictInt = 90,
 ) -> str:
-    """Create a Stripe Checkout link for starter_pack ($9 / 400 non-expiring credits, default), growth_pack ($29 / 1,500 non-expiring credits), or creator_pro ($39/mo / 3,000 credits/mo).
+    """Create a Stripe Checkout link for starter_pack ($9 / 400 non-expiring credits, default), growth_pack ($29 / 1,500 non-expiring credits), or creator_pro ($39/mo / 3,000 credits/mo) (0 credits).
 
     Ask the user to confirm the plan first. When open_browser=True on a local desktop, opens Stripe Checkout
     directly and auto-activates the paid key in the same turn with zero copy-paste; returns immediately if headless/CI/SSH.
@@ -180,7 +182,7 @@ def activate_paid_key(
     session_id: Optional[str] = None,
     wait_seconds: StrictInt = 30,
 ) -> str:
-    """Redeem any pending Stripe Checkout session into ~/.creatorsignal/credentials.json (returns masked key previews only)."""
+    """Redeem any pending Stripe Checkout session into ~/.creatorsignal/credentials.json (returns masked key previews only) (0 credits)."""
     client = _make_client()
     if type(wait_seconds) is not int:
         return _dumps({"status": "error", "error": "invalid_request", "message": "wait_seconds must be a strict integer."})
@@ -192,7 +194,7 @@ def activate_paid_key(
 
 @mcp.tool()
 def get_billing_status(check_remote_quota: StrictBool = True) -> str:
-    """Inspect active tier, masked API key preview, pending checkouts, and live remaining credit balance (non-expiring packs or monthly Pro)."""
+    """Inspect active tier, masked API key preview, pending checkouts, and live remaining credit balance (non-expiring packs or monthly Pro) (0 credits)."""
     client = _make_client()
     if type(check_remote_quota) is not bool:
         return _dumps({"status": "error", "error": "invalid_request", "message": "check_remote_quota must be a strict boolean."})
@@ -203,6 +205,13 @@ def get_billing_status(check_remote_quota: StrictBool = True) -> str:
 
 
 def run_mcp_server() -> None:  # pragma: no cover
+    if sys.stdin.isatty():
+        print(
+            "creatorsignal-mcp is a stdio MCP server awaiting JSON-RPC on stdin.\n"
+            "For interactive CLI usage, run: creatorsignal --help (Press Ctrl+C to exit).",
+            file=sys.stderr,
+            flush=True,
+        )
     mcp.run()
 
 

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import re
+import socket
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -24,6 +26,9 @@ DEFAULT_PLAN = "starter_pack"
 VALID_PLANS = ("starter_pack", "growth_pack", "creator_pro")
 SUBSCRIPTION_PLANS: tuple[str, ...] = ("creator_pro",)
 _SIGNAL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
+_API_KEY_RE = re.compile(r"^cs_[a-z]+_[A-Za-z0-9_-]{8,}$")
+DEFAULT_TIMEOUT_SEC = 35.0
+DEFAULT_BRIEF_TIMEOUT_SEC = 120.0
 
 ALLOWED_API_ERROR_CODES = frozenset(
     {
@@ -72,6 +77,27 @@ AGENT_UPGRADE_HINT = (
     "open_browser=True, wait_seconds=90) to open Stripe Checkout directly and auto-activate the key with zero copy-paste."
 )
 
+TRIAL_429_RECOVERY_HINT = (
+    "Already minted a key on creatorsignal.pages.dev? Save it locally with: "
+    "creatorsignal billing set-key <YOUR_KEY> (or export CREATORSIGNAL_API_KEY=<YOUR_KEY>) — "
+    "or upgrade via: creatorsignal billing checkout starter_pack"
+)
+
+
+def _normalize_quota_fields(quota: Dict[str, Any]) -> Dict[str, Any]:
+    """Ensure canonical credits_used / credits_limit / credits_remaining exist alongside legacy fields."""
+    out = dict(quota)
+    used = out.get("credits_used", out.get("runs_used"))
+    limit = out.get("credits_limit", out.get("quota_limit", out.get("free_quota_limit")))
+    remaining = out.get("credits_remaining", out.get("remaining"))
+    if isinstance(used, int):
+        out["credits_used"] = used
+    if isinstance(limit, int):
+        out["credits_limit"] = limit
+    if isinstance(remaining, int):
+        out["credits_remaining"] = remaining
+    return out
+
 
 class CreatorSignalApiError(RuntimeError):
     """Structured, secret-scrubbed error returned by CreatorSignal API calls."""
@@ -83,18 +109,20 @@ class CreatorSignalApiError(RuntimeError):
         status_code: int = 0,
         error_code: str = "upstream_error",
         upgrade_hint: Optional[str] = None,
-        credits_charged: int = 0,
+        credits_charged: Optional[int] = 0,
         credits_refunded: Optional[int] = None,
         refund_unconfirmed: bool = False,
+        credit_settlement_unknown: bool = False,
         extra: Optional[Dict[str, Any]] = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.error_code = error_code if error_code in ALLOWED_API_ERROR_CODES else "upstream_error"
         self.upgrade_hint = upgrade_hint
-        self.credits_charged = credits_charged
+        self.credits_charged = None if credit_settlement_unknown else credits_charged
         self.credits_refunded = credits_refunded
-        self.refund_unconfirmed = bool(refund_unconfirmed)
+        self.refund_unconfirmed = bool(refund_unconfirmed or credit_settlement_unknown)
+        self.credit_settlement_unknown = bool(credit_settlement_unknown)
         self.extra = dict(extra or {})
 
     def to_dict(self) -> Dict[str, Any]:
@@ -109,6 +137,8 @@ class CreatorSignalApiError(RuntimeError):
             out["credits_refunded"] = self.credits_refunded
         if self.refund_unconfirmed:
             out["refund_unconfirmed"] = True
+        if self.credit_settlement_unknown:
+            out["credit_settlement_unknown"] = True
         if self.upgrade_hint:
             out["upgrade_hint"] = self.upgrade_hint
         for k, v in self.extra.items():
@@ -129,12 +159,14 @@ class CreatorSignalClient:
         allowed_checkout_hosts: Sequence[str] = DEFAULT_ALLOWED_CHECKOUT_HOSTS,
         allow_loopback_http_checkout_for_tests: bool = False,
         allow_untrusted_issuer_auto_open: bool = False,
-        timeout: float = 30.0,
+        timeout: float = DEFAULT_TIMEOUT_SEC,
+        brief_timeout: float = DEFAULT_BRIEF_TIMEOUT_SEC,
     ) -> None:
         # P1-6: Keep built-in default_api_url CONSTANT so CLI --api-url override NEVER inherits
         # ambient CREATORSIGNAL_API_KEY or default-issuer vault keys!
         self.explicit_api_url = normalize_issuer_origin(api_url) if api_url else None
         self.timeout = float(timeout)
+        self.brief_timeout = float(brief_timeout)
         self.billing = AgentBillingVaultClient(
             product_slug="creatorsignal",
             key_prefix="cs",
@@ -167,6 +199,15 @@ class CreatorSignalClient:
     def redact(self, payload: Any, extra_secrets: Sequence[Optional[str]] = ()) -> Any:
         return self.billing.redact_payload(payload, self._known_secrets(extra_secrets))
 
+    @staticmethod
+    def _is_timeout_exception(exc: BaseException) -> bool:
+        if isinstance(exc, (TimeoutError, socket.timeout)):
+            return True
+        reason = getattr(exc, "reason", None)
+        if isinstance(reason, (TimeoutError, socket.timeout)):
+            return True
+        return "timed out" in str(exc).lower()
+
     def _request_json(
         self,
         method: str,
@@ -175,6 +216,9 @@ class CreatorSignalClient:
         api_key: Optional[str] = None,
         api_url: Optional[str] = None,
         payload: Optional[Dict[str, Any]] = None,
+        timeout_override: Optional[float] = None,
+        credit_charging: bool = False,
+        retry_hint: Optional[str] = None,
     ) -> tuple[int, Dict[str, Any]]:
         target_origin = normalize_issuer_origin(api_url or self.explicit_api_url or self.billing.default_api_url)
         url = f"{target_origin}{path}"
@@ -192,9 +236,10 @@ class CreatorSignalClient:
         req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method.upper())
         opener = urllib.request.build_opener(_SameOriginRedirectHandler(target_origin))
         known = self._known_secrets([api_key])
+        effective_timeout = float(timeout_override) if timeout_override is not None else self.timeout
 
         try:
-            with opener.open(req, timeout=self.timeout) as resp:
+            with opener.open(req, timeout=effective_timeout) as resp:
                 status = int(resp.getcode() or 200)
                 raw = resp.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as exc:
@@ -204,6 +249,22 @@ class CreatorSignalClient:
             raise
         except Exception as exc:
             msg = self.billing.redact_text(str(exc), known)
+            is_timeout = self._is_timeout_exception(exc)
+            if credit_charging:
+                hint_suffix = f" {retry_hint}" if retry_hint else ""
+                lead = (
+                    f"Request timed out waiting for CreatorSignal API ({msg})"
+                    if is_timeout
+                    else f"Network connection interrupted waiting for CreatorSignal API ({msg})"
+                )
+                raise CreatorSignalApiError(
+                    f"{lead}; credit settlement is unknown until checked.{hint_suffix}",
+                    status_code=0,
+                    error_code="network_error",
+                    credits_charged=None,
+                    refund_unconfirmed=True,
+                    credit_settlement_unknown=True,
+                ) from None
             raise CreatorSignalApiError(
                 f"Network error contacting CreatorSignal API: {msg}",
                 status_code=0,
@@ -289,6 +350,11 @@ class CreatorSignalClient:
             self._parse_nonneg_int(raw_refunded, "credits_refunded") if raw_refunded is not None else None
         )
         refund_unconfirmed = bool(charged > 0 or (status >= 500 and refunded == 0 and "credits_refunded" in detail))
+        extra: Dict[str, Any] = {}
+        if isinstance(detail.get("silo_status"), dict):
+            extra["silo_status"] = detail["silo_status"]
+        if isinstance(detail.get("recovery_hint"), str) and detail["recovery_hint"].strip():
+            extra["recovery_hint"] = self.billing.redact_text(detail["recovery_hint"], known)
 
         raise CreatorSignalApiError(
             safe_msg,
@@ -298,6 +364,7 @@ class CreatorSignalClient:
             credits_charged=charged,
             credits_refunded=refunded,
             refund_unconfirmed=refund_unconfirmed,
+            extra=extra,
         )
 
     def _resolve_auth(self, *, allow_exhausted: bool = False) -> tuple[Optional[str], str, Dict[str, Any]]:
@@ -387,7 +454,16 @@ class CreatorSignalClient:
         if max_x_posts is not None:
             payload["max_x_posts"] = max_x_posts
 
-        status, data = self._request_json("POST", "/v1/signals", api_key=api_key, api_url=api_url, payload=payload)
+        status, data = self._request_json(
+            "POST",
+            "/v1/signals",
+            api_key=api_key,
+            api_url=api_url,
+            payload=payload,
+            timeout_override=self.brief_timeout if with_brief else self.timeout,
+            credit_charging=True,
+            retry_hint="Re-run the same scan to retrieve a cached result (0 credits) or verify balance via `creatorsignal billing status`.",
+        )
         if status not in (200, 201):
             self._raise_for_api_error(status, data, api_key=api_key, api_url=api_url)
 
@@ -409,8 +485,12 @@ class CreatorSignalClient:
             except CreatorSignalApiError as exc:
                 data["brief_error"] = self.redact(exc.to_dict(), [api_key])
                 data["brief_credits_charged"] = exc.credits_charged
-                data["total_credits_charged"] = scan_credits + exc.credits_charged
-                if exc.refund_unconfirmed or exc.credits_charged > 0:
+                data["total_credits_charged"] = (
+                    None if exc.credits_charged is None else scan_credits + exc.credits_charged
+                )
+                if exc.credit_settlement_unknown:
+                    data["credit_settlement_unknown"] = True
+                if exc.refund_unconfirmed or (exc.credits_charged is not None and exc.credits_charged > 0):
                     data["refund_unconfirmed"] = True
 
         if meta.get("auto_redeemed"):
@@ -439,13 +519,105 @@ class CreatorSignalClient:
                 error_code="unauthorized",
                 upgrade_hint=AGENT_UPGRADE_HINT,
             )
-        status, data = self._request_json("POST", f"/v1/signals/{sid}/brief", api_key=api_key, api_url=api_url, payload={})
+        status, data = self._request_json(
+            "POST",
+            f"/v1/signals/{sid}/brief",
+            api_key=api_key,
+            api_url=api_url,
+            payload={},
+            timeout_override=self.brief_timeout,
+            credit_charging=True,
+            retry_hint=f"Re-run `creatorsignal brief {sid}` to retrieve the completed cached brief (0 credits) or trigger stale-lock atomic refund.",
+        )
         if status != 200:
             self._raise_for_api_error(status, data, api_key=api_key, api_url=api_url)
         return self.redact(data, [api_key])
 
+    def save_api_key(self, api_key: str, *, verify_remote: bool = True) -> Dict[str, Any]:
+        """Validate and persist an existing web-minted or paid `cs_*` API key into ~/.creatorsignal/credentials.json (0600)."""
+        raw_key = str(api_key or "").strip()
+        if not _API_KEY_RE.match(raw_key):
+            raise CreatorSignalApiError(
+                "Invalid CreatorSignal API key format. Expected a key starting with cs_trial_, cs_paid_, or cs_pro_.",
+                status_code=400,
+                error_code="invalid_request",
+            )
+
+        cred_path = self.billing.resolve_credentials_path()
+        with self.billing._vault_lock(cred_path) as (dir_fd, cred_name):
+            vault = self.billing._read_vault_unlocked(dir_fd, cred_name)
+            target_origin = self.billing._resolve_target_issuer(self.explicit_api_url, vault)
+
+        inferred_tier = (
+            "creator_pro"
+            if raw_key.startswith("cs_pro_")
+            else "starter_pack"
+            if raw_key.startswith("cs_paid_")
+            else "trial"
+        )
+        inferred_mode = "sandbox" if self.billing.is_sandbox_api_key(raw_key) else "live"
+        quota_payload: Optional[Dict[str, Any]] = None
+        verified_tier = inferred_tier
+        quota_remaining_hint: Optional[int] = None
+
+        if verify_remote:
+            status, data = self._request_json("GET", "/v1/billing/quota", api_key=raw_key, api_url=target_origin)
+            if status != 200:
+                self._raise_for_api_error(status, data, api_key=raw_key, api_url=target_origin)
+            quota_payload = _normalize_quota_fields(data)
+            verified_tier = str(quota_payload.get("tier") or quota_payload.get("api_key_tier") or inferred_tier)
+            rem = quota_payload.get("credits_remaining", quota_payload.get("remaining"))
+            if isinstance(rem, int):
+                quota_remaining_hint = rem
+
+        now_sec = int(time.time())
+        with self.billing._vault_lock(cred_path) as (dir_fd, cred_name):
+            vault = self.billing._read_vault_unlocked(dir_fd, cred_name)
+            self.billing._upsert_key_record(
+                vault,
+                {
+                    "key_id": self.billing._key_id(raw_key),
+                    "api_key": raw_key,
+                    "tier": verified_tier,
+                    "plan": verified_tier,
+                    "mode": inferred_mode,
+                    "issuer_origin": target_origin,
+                    "session_id": None,
+                    "quota_remaining_hint": quota_remaining_hint,
+                    "exhausted_at": None,
+                    "activated_at": now_sec,
+                },
+            )
+            vault["api_url"] = target_origin
+            self.billing._write_vault_unlocked(dir_fd, cred_name, vault)
+
+        out: Dict[str, Any] = {
+            "status": "saved",
+            "stored": True,
+            "verified": verify_remote,
+            "tier": verified_tier,
+            "key_preview": self.billing.mask_api_key(raw_key),
+            "api_url": target_origin,
+            "credentials_path": str(cred_path),
+        }
+        if quota_payload is not None:
+            out["quota"] = quota_payload
+            if "credits_remaining" in quota_payload:
+                out["credits_remaining"] = quota_payload["credits_remaining"]
+            if "credits_limit" in quota_payload:
+                out["credits_limit"] = quota_payload["credits_limit"]
+            if "credits_used" in quota_payload:
+                out["credits_used"] = quota_payload["credits_used"]
+        return self.redact(out, [raw_key])
+
     def claim_free_trial(self, *, owner: str = "mcp-agent", force: bool = False) -> Dict[str, Any]:
         res = self.billing.claim_trial_key(owner=owner, api_url=self.explicit_api_url, force=force)
+        if isinstance(res, dict) and (
+            res.get("status") == "trial_already_issued" or res.get("error") == "trial_key_already_issued"
+        ):
+            res = dict(res)
+            res.setdefault("recovery_hint", TRIAL_429_RECOVERY_HINT)
+            res.setdefault("upgrade_hint", AGENT_UPGRADE_HINT)
         return self.redact(res)
 
     def create_payment_link(
@@ -481,4 +653,15 @@ class CreatorSignalClient:
             reveal_key=False,
             check_remote_quota=check_remote_quota,
         )
+        if isinstance(res, dict):
+            res = dict(res)
+            if isinstance(res.get("quota"), dict):
+                normalized_q = _normalize_quota_fields(res["quota"])
+                res["quota"] = normalized_q
+                if "credits_used" in normalized_q:
+                    res["credits_used"] = normalized_q["credits_used"]
+                if "credits_limit" in normalized_q:
+                    res["credits_limit"] = normalized_q["credits_limit"]
+                if "credits_remaining" in normalized_q:
+                    res["credits_remaining"] = normalized_q["credits_remaining"]
         return self.redact(res)

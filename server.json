@@ -3,13 +3,13 @@
   "name": "io.github.hendrixAIDev/creatorsignal",
   "title": "CreatorSignal",
   "description": "Cross-silo creator & topic intelligence MCP (YouTube, News, HN, Podcasts, X) with verified proof.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "websiteUrl": "https://creatorsignal.pages.dev",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "creatorsignal-mcp",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "transport": {
         "type": "stdio"
       },

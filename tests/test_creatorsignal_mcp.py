@@ -38,6 +38,8 @@ class _MockB2AServer:
         self.echo_secret_error = False
         self.malformed_charge_secret = False
         self.unconfirmed_brief_502 = False
+        self.trial_429 = False
+        self.brief_delay_sec = 0.0
 
         server_ref = self
 
@@ -152,6 +154,18 @@ class _MockB2AServer:
                 body = self._read_json()
 
                 if self.path == "/v1/billing/trial":
+                    if server_ref.trial_429:
+                        self._send(
+                            429,
+                            {
+                                "detail": {
+                                    "error": "trial_key_already_issued",
+                                    "message": "A free trial key has already been issued for this IP within the last 24 hours.",
+                                }
+                            },
+                            headers={"Retry-After": "86300"},
+                        )
+                        return
                     server_ref.keys[server_ref.trial_key] = {
                         "tier": "trial",
                         "quota_limit": 60,
@@ -306,6 +320,8 @@ class _MockB2AServer:
                         )
                         return
                     cost = 150 if include_x else 10
+                    if server_ref.brief_delay_sec > 0:
+                        time.sleep(server_ref.brief_delay_sec)
                     rem_before = rec["quota_limit"] - rec["used_count"]
                     if rem_before < cost:
                         self._send(
@@ -376,6 +392,8 @@ class _MockB2AServer:
                             },
                         )
                         return
+                    if server_ref.brief_delay_sec > 0:
+                        time.sleep(server_ref.brief_delay_sec)
                     rem_before = rec["quota_limit"] - rec["used_count"]
                     if rem_before < 40:
                         self._send(
@@ -403,14 +421,42 @@ class _MockB2AServer:
                                         "brand_or_category": "Sony Alpha",
                                         "fit_type": "production_fit",
                                         "confidence": "high",
-                                        "rationale": "Camera gear workflow match",
+                                        "rationale": "Camera gear workflow match across extended blind lens testing segments with sustained viewer retention and strong credibility.",
                                         "pitch_angle": "Sponsor blind lens test",
                                         "evidence_ids": ["ev_hn_101"],
+                                        "evidence_urls": ["https://news.ycombinator.com/item?id=101"],
                                     }
                                 ],
-                                "peer_and_comment_gaps": [],
-                                "reputation_polarity_summary": {"overall_stance": "positive", "trust_drivers": [], "risk_polarities": []},
-                                "cited_next_video_hooks": [],
+                                "peer_and_comment_gaps": [
+                                    {
+                                        "gap_title": "Low-light handheld lens comparison",
+                                        "audience_friction": "Viewers want real street footage instead of studio charts.",
+                                        "opportunity": "Shoot a night walk blind test.",
+                                        "evidence_ids": ["ev_hn_101"],
+                                        "evidence_urls": ["https://news.ycombinator.com/item?id=101"],
+                                    }
+                                ],
+                                "reputation_polarity_summary": {
+                                    "overall_stance": "positive",
+                                    "trust_drivers": [
+                                        {
+                                            "theme": "Blind testing transparency",
+                                            "summary": "Audiences trust repeatable blind comparison methodology.",
+                                            "evidence_ids": ["ev_hn_101"],
+                                            "evidence_urls": ["https://news.ycombinator.com/item?id=101"],
+                                        }
+                                    ],
+                                    "risk_polarities": [],
+                                },
+                                "cited_next_video_hooks": [
+                                    {
+                                        "hook_title": "Night Street Blind Camera Test",
+                                        "angle": "Real-world low-light comparison",
+                                        "why_now": "Directly answers top comment gap",
+                                        "evidence_ids": ["ev_hn_101"],
+                                        "evidence_urls": ["https://news.ycombinator.com/item?id=101"],
+                                    }
+                                ],
                             },
                             "quota": {
                                 "tier": rec["tier"],
@@ -681,7 +727,7 @@ def test_cli_surfaces_registry_metadata_wheel_skills_and_real_stdio_mcp(
 
         # 1) Verify `creatorsignal-mcp --version`
         ver_proc = subprocess.run([mcp_bin, "--version"], check=True, capture_output=True, text=True)
-        assert ver_proc.stdout.strip() == "creatorsignal-mcp 0.1.0"
+        assert ver_proc.stdout.strip() == "creatorsignal-mcp 0.1.1"
 
         # 2) Verify BARE `creatorsignal-mcp` launches real MCP stdio server and lists all 8 tools
         #    (keep stdin open until id=2 arrives to avoid EOF race before tools/list flushes)
@@ -724,6 +770,7 @@ def test_cli_surfaces_registry_metadata_wheel_skills_and_real_stdio_mcp(
                         break
             assert init_resp is not None, f"Missing initialize response; stderr={proc.stderr.read()!r}"
             assert init_resp["result"]["serverInfo"]["name"] == "creatorsignal-mcp"
+            assert init_resp["result"]["serverInfo"]["version"] == "0.1.1"
 
             proc.stdin.write(f"{inited_notif}\n{list_req}\n")
             proc.stdin.flush()
@@ -820,4 +867,160 @@ def test_stage2d_p2_13_charge_uncertainty_zero_balance_reads_p2_14_malformed_cha
         txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
         assert "50 free" not in txt.lower(), f"Stale '50 free' copy found in {rel}"
         assert "50-credit" not in txt.lower(), f"Stale '50-credit' copy found in {rel}"
+
+
+def test_phase2_ux_brief_timeout_set_key_429_recovery_tty_skills_and_full_brief_rendering(
+    mock_b2a_server: _MockB2AServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cred_path = tmp_path / "p2_vault" / "credentials.json"
+    monkeypatch.setenv("CREATORSIGNAL_API_URL", mock_b2a_server.base_url)
+    monkeypatch.setenv("CREATORSIGNAL_CREDENTIALS_PATH", str(cred_path))
+    monkeypatch.delenv("CREATORSIGNAL_API_KEY", raising=False)
+
+    # P0-1: Default timeout is 35.0s and dedicated brief timeout is 120.0s
+    c_defaults = CreatorSignalClient(api_url=mock_b2a_server.base_url, credentials_path=cred_path)
+    assert c_defaults.timeout == 35.0
+    assert c_defaults.brief_timeout == 120.0
+
+    # P0-4: `creatorsignal billing trial` on 429 exits 1 with recovery_hint + CLI upgrade_hint
+    mock_b2a_server.trial_429 = True
+    rc_429 = b2a_cli.main(["billing", "--json", "trial"])
+    assert rc_429 == 1
+    out_429 = json.loads(capsys.readouterr().out)
+    assert out_429["status"] == "trial_already_issued"
+    assert "creatorsignal billing set-key" in out_429["recovery_hint"]
+    assert "creatorsignal billing checkout" in out_429["upgrade_hint"]
+    mock_b2a_server.trial_429 = False
+
+    # P0-4: `creatorsignal billing set-key <key>` validates, verifies remotely, writes 0600 vault, never echoes raw key
+    mock_b2a_server.keys[mock_b2a_server.trial_key] = {"tier": "trial", "quota_limit": 60, "used_count": 0}
+    assert b2a_cli.main(["billing", "--json", "set-key", mock_b2a_server.trial_key]) == 0
+    saved_out = capsys.readouterr().out
+    assert mock_b2a_server.trial_key not in saved_out
+    saved_json = json.loads(saved_out)
+    assert saved_json["status"] == "saved"
+    assert saved_json["stored"] is True
+    assert saved_json["credits_remaining"] == 60
+    assert stat.S_IMODE(os.stat(cred_path).st_mode) == 0o600
+
+    # P2-3: `billing status` and MCP `get_billing_status` include credits_used / credits_limit / credits_remaining
+    st_mcp = json.loads(mcp_server.get_billing_status())
+    assert st_mcp["credits_used"] == 0
+    assert st_mcp["credits_limit"] == 60
+    assert st_mcp["credits_remaining"] == 60
+    assert st_mcp["quota"]["credits_remaining"] == 60
+
+    # P1-6: CLI 402 rewrites MCP upgrade_hint to CLI-native `creatorsignal billing checkout`
+    rc_x = b2a_cli.main(["signal", "@MKBHD", "--include-x", "--json"])
+    assert rc_x == 1
+    err_x = json.loads(capsys.readouterr().err)
+    assert "creatorsignal billing checkout" in err_x["upgrade_hint"]
+    assert "create_payment_link" not in err_x["upgrade_hint"]
+
+    # P1-6: `signal --help` states 0/10/150/+40 credit costs; MCP 4 zero-credit tools state `(0 credits)`
+    parser = b2a_cli.build_parser()
+    sig_help = " ".join(parser._subparsers._group_actions[0].choices["signal"].format_help().split())  # type: ignore[union-attr]
+    assert "0 credits @MrBeast showcase / 10 credits standard / 150 credits --include-x / +40 credits --brief" in sig_help
+    for fn in (
+        mcp_server.claim_free_trial,
+        mcp_server.create_payment_link,
+        mcp_server.activate_paid_key,
+        mcp_server.get_billing_status,
+    ):
+        assert "(0 credits)" in (fn.__doc__ or "")
+
+    # P1-6: Non-JSON `creatorsignal brief` prints stderr progress notice & renders ALL 4 sections + clickable URLs without 120-char slice
+    assert b2a_cli.main(["signal", "@MKBHD", "--json"]) == 0
+    sig_id = json.loads(capsys.readouterr().out)["signal_id"]
+    assert b2a_cli.main(["brief", sig_id]) == 0
+    captured = capsys.readouterr()
+    assert "Generating Stage-2 AI Deep Brief" in captured.err
+    assert "## Reputation & Polarity Summary" in captured.out
+    assert "## Sponsor Opportunities" in captured.out
+    assert "sustained viewer retention and strong credibility." in captured.out  # no 120-char truncation!
+    assert "## Peer & Comment Gaps" in captured.out
+    assert "## Cited Next-Video Hooks" in captured.out
+    assert "https://news.ycombinator.com/item?id=101" in captured.out
+
+    # P0-1: Simulated client read timeout on `generate_brief` reports credit_settlement_unknown=True & credits_charged=None
+    c_short = CreatorSignalClient(api_url=mock_b2a_server.base_url, credentials_path=cred_path, brief_timeout=0.05)
+    mock_b2a_server.brief_delay_sec = 0.25
+    try:
+        with pytest.raises(CreatorSignalApiError) as to_exc:
+            c_short.generate_brief(sig_id)
+        to_dict = to_exc.value.to_dict()
+        assert to_dict["credit_settlement_unknown"] is True
+        assert to_dict["credits_charged"] is None
+        assert f"creatorsignal brief {sig_id}" in to_dict["message"]
+    finally:
+        mock_b2a_server.brief_delay_sec = 0.0
+
+    # P1-7: `creatorsignal skills install --target <tmp>` installs all 4 SKILL.md packs
+    skills_dst = tmp_path / "installed_skills"
+    assert b2a_cli.main(["skills", "install", "--target", str(skills_dst), "--json"]) == 0
+    skills_res = json.loads(capsys.readouterr().out)
+    assert skills_res["skills_installed"] == 4
+    for skill in ("creator-sponsor-intel", "comment-gap-ideation", "topic-radar", "brand-sentiment-audit"):
+        assert (skills_dst / skill / "SKILL.md").is_file()
+
+    # P1-4: TTY launch prints friendly stderr hint before mcp.run()
+    ran_mcp: list[bool] = []
+    monkeypatch.setattr(mcp_server.mcp, "run", lambda: ran_mcp.append(True))
+    monkeypatch.setattr(mcp_server.sys.stdin, "isatty", lambda: True)
+    mcp_server.run_mcp_server()
+    tty_err = capsys.readouterr().err
+    assert ran_mcp == [True]
+    assert "creatorsignal-mcp is a stdio MCP server" in tty_err
+    assert "creatorsignal --help" in tty_err
+
+    # R1 P2-c: Mid-flight non-timeout connection drop (e.g. RemoteDisconnected / ConnectionResetError)
+    # on credit-charging POST marks credit_settlement_unknown=True & credits_charged=None!
+    import http.client
+    import io
+    import urllib.request
+
+    class _DroppingOpener:
+        def open(self, req: Any, timeout: float = 0.0) -> Any:
+            raise http.client.RemoteDisconnected("Remote end closed connection without response")
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *a, **kw: _DroppingOpener())
+    with pytest.raises(CreatorSignalApiError) as drop_exc:
+        c_defaults.generate_brief(sig_id)
+    drop_dict = drop_exc.value.to_dict()
+    assert drop_dict["credit_settlement_unknown"] is True
+    assert drop_dict["credits_charged"] is None
+    assert drop_dict["refund_unconfirmed"] is True
+    assert f"creatorsignal brief {sig_id}" in drop_dict["message"]
+
+    with pytest.raises(CreatorSignalApiError) as scan_drop_exc:
+        c_defaults.scan_signal("@Fireship")
+    scan_drop_dict = scan_drop_exc.value.to_dict()
+    assert scan_drop_dict["credit_settlement_unknown"] is True
+    assert scan_drop_dict["credits_charged"] is None
+    monkeypatch.undo()
+
+    # Re-bind env vars after undo for R1 P2-g stdin/prompt `billing set-key` checks
+    monkeypatch.setenv("CREATORSIGNAL_API_URL", mock_b2a_server.base_url)
+    monkeypatch.setenv("CREATORSIGNAL_CREDENTIALS_PATH", str(cred_path))
+    monkeypatch.delenv("CREATORSIGNAL_API_KEY", raising=False)
+
+    # R1 P2-g: `billing set-key --stdin` reads from stdin without exposing key in argv
+    monkeypatch.setattr(b2a_cli.sys, "stdin", io.StringIO(f"{mock_b2a_server.trial_key}\n"))
+    assert b2a_cli.main(["billing", "--json", "set-key", "--stdin"]) == 0
+    stdin_out = capsys.readouterr().out
+    assert mock_b2a_server.trial_key not in stdin_out
+    assert json.loads(stdin_out)["status"] == "saved"
+
+    # R1 P2-g: omitting positional key on interactive TTY falls back to getpass.getpass()
+    class _FakeTty(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    monkeypatch.setattr(b2a_cli.sys, "stdin", _FakeTty(""))
+    monkeypatch.setattr(b2a_cli.getpass, "getpass", lambda _prompt="": mock_b2a_server.trial_key)
+    assert b2a_cli.main(["billing", "--json", "set-key"]) == 0
+    prompt_out = capsys.readouterr().out
+    assert mock_b2a_server.trial_key not in prompt_out
+    assert json.loads(prompt_out)["status"] == "saved"
+
 
