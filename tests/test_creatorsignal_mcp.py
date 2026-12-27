@@ -683,7 +683,8 @@ def test_cli_surfaces_registry_metadata_wheel_skills_and_real_stdio_mcp(
         ver_proc = subprocess.run([mcp_bin, "--version"], check=True, capture_output=True, text=True)
         assert ver_proc.stdout.strip() == "creatorsignal-mcp 0.1.0"
 
-        # 2) Verify BARE `creatorsignal-mcp` launches real MCP stdio server and lists all 8 tools!
+        # 2) Verify BARE `creatorsignal-mcp` launches real MCP stdio server and lists all 8 tools
+        #    (keep stdin open until id=2 arrives to avoid EOF race before tools/list flushes)
         init_req = json.dumps(
             {
                 "jsonrpc": "2.0",
@@ -698,20 +699,51 @@ def test_cli_surfaces_registry_metadata_wheel_skills_and_real_stdio_mcp(
         )
         inited_notif = json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
         list_req = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
-        stdin_payload = f"{init_req}\n{inited_notif}\n{list_req}\n"
 
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             [mcp_bin],
-            input=stdin_payload,
-            capture_output=True,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=15,
-            check=True,
         )
-        lines = [json.loads(line) for line in proc.stdout.splitlines() if line.strip().startswith("{")]
-        init_resp = next(m for m in lines if m.get("id") == 1)
-        assert init_resp["result"]["serverInfo"]["name"] == "creatorsignal-mcp"
-        tools_resp = next(m for m in lines if m.get("id") == 2)
+        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+        try:
+            proc.stdin.write(f"{init_req}\n")
+            proc.stdin.flush()
+            init_resp: Dict[str, Any] | None = None
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                line = proc.stdout.readline()
+                if not line:
+                    break
+                if line.strip().startswith("{"):
+                    msg = json.loads(line)
+                    if msg.get("id") == 1:
+                        init_resp = msg
+                        break
+            assert init_resp is not None, f"Missing initialize response; stderr={proc.stderr.read()!r}"
+            assert init_resp["result"]["serverInfo"]["name"] == "creatorsignal-mcp"
+
+            proc.stdin.write(f"{inited_notif}\n{list_req}\n")
+            proc.stdin.flush()
+            tools_resp: Dict[str, Any] | None = None
+            while time.monotonic() < deadline:
+                line = proc.stdout.readline()
+                if not line:
+                    break
+                if line.strip().startswith("{"):
+                    msg = json.loads(line)
+                    if msg.get("id") == 2:
+                        tools_resp = msg
+                        break
+            assert tools_resp is not None, f"Missing tools/list response; stderr={proc.stderr.read()!r}"
+            proc.stdin.close()
+            assert proc.wait(timeout=15) == 0
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
         tool_names = {t["name"] for t in tools_resp["result"]["tools"]}
         assert tool_names == {
             "scan_creator_signal",
