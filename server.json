@@ -1,0 +1,26 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.hendrixAIDev/creatorsignal",
+  "title": "CreatorSignal",
+  "description": "Cross-silo creator & topic intelligence MCP (YouTube, News, HN, Podcasts, X) with verified proof.",
+  "version": "0.1.0",
+  "websiteUrl": "https://creatorsignal.pages.dev",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "creatorsignal-mcp",
+      "version": "0.1.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "CREATORSIGNAL_API_KEY",
+          "description": "Optional API key (or use claim_free_trial / create_payment_link for zero-copy-paste setup).",
+          "isRequired": false,
+          "isSecret": true
+        }
+      ]
+    }
+  ]
+}

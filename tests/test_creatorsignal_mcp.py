@@ -1,0 +1,791 @@
+"""Comprehensive Stage 2B tests for CreatorSignal B2A MIT client, CLI, MCP server, billing vault, skills, and wheel."""
+
+from __future__ import annotations
+
+import hashlib
+import http.server
+import inspect
+import json
+import os
+import stat
+import subprocess
+import tempfile
+import threading
+import time
+import zipfile
+from pathlib import Path
+from typing import Any, Dict
+
+import pytest
+
+from creatorsignal_mcp import cli as b2a_cli
+from creatorsignal_mcp import mcp_server
+from creatorsignal_mcp.client import CreatorSignalApiError, CreatorSignalClient
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+class _MockB2AServer:
+    """Thread-safe local HTTP server faithfully mimicking CreatorSignal Cloudflare Worker routes."""
+
+    def __init__(self) -> None:
+        self.trial_key = "cs_trial_aaaaaaaaaaaaaaaa11111111"
+        self.paid_key = "cs_paid_bbbbbbbbbbbbbbbb22222222"
+        self.keys: Dict[str, Dict[str, Any]] = {}
+        self.pending_sessions: Dict[str, Dict[str, Any]] = {}
+        self.signals: Dict[str, Dict[str, Any]] = {}
+        self.redeem_ready = True
+        self.echo_secret_error = False
+        self.malformed_charge_secret = False
+        self.unconfirmed_brief_502 = False
+
+        server_ref = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def _send(self, status: int, body: Dict[str, Any], headers: Dict[str, str] | None = None) -> None:
+                raw = json.dumps(body).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                for k, v in (headers or {}).items():
+                    self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _read_json(self) -> Dict[str, Any]:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length <= 0:
+                    return {}
+                return json.loads(self.rfile.read(length).decode("utf-8"))
+
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path == "/v1/showcase/mrbeast":
+                    self._send(
+                        200,
+                        {
+                            "signal_id": "showcase_mrbeast",
+                            "target": "@MrBeast",
+                            "source_tier": "showcase",
+                            "showcase": True,
+                            "cached": True,
+                            "credits_charged": 0,
+                            "independent_sources_count": 5,
+                            "evidence_count": 8,
+                            "reputation_polarity": {"positive": 308, "neutral": 640, "negative": 213, "total_classified": 1161},
+                            "top_highlights": ["Verified @MrBeast 3-model consensus showcase"],
+                        },
+                    )
+                    return
+
+                if self.path == "/v1/signals/showcase_mrbeast/evidence":
+                    self._send(
+                        200,
+                        {
+                            "signal_id": "showcase_mrbeast",
+                            "target": "@MrBeast",
+                            "showcase": True,
+                            "credits_charged": 0,
+                            "evidence_count": 1,
+                            "evidence": [
+                                {
+                                    "evidence_id": "ev_mb_yt_juan_01",
+                                    "platform": "youtube",
+                                    "url": "https://www.youtube.com/watch?v=q6fgVVmdpgY&lc=UgxDjC3eUvzAzR7-dZ94AaABAg",
+                                    "title": "Viewer Comment",
+                                    "excerpt": "Juan is the example of a hard-working dad",
+                                    "purity": {"explicit_target_match": True, "self_authored": False, "body_citation_verified": True},
+                                }
+                            ],
+                        },
+                    )
+                    return
+
+                if self.path == "/v1/billing/quota":
+                    key = self.headers.get("X-API-Key", "")
+                    rec = server_ref.keys.get(key)
+                    if not rec:
+                        self._send(401, {"detail": {"error": "unauthorized", "message": "Invalid key"}})
+                        return
+                    rem = max(0, rec["quota_limit"] - rec["used_count"])
+                    self._send(
+                        200,
+                        {
+                            "api_key_tier": rec["tier"],
+                            "tier": rec["tier"],
+                            "is_renewable": rec["tier"] == "creator_pro",
+                            "current_period_end": None,
+                            "runs_used": rec["used_count"],
+                            "free_quota_limit": rec["quota_limit"],
+                            "quota_limit": rec["quota_limit"],
+                            "remaining": rem,
+                            "credits_used": rec["used_count"],
+                            "credits_limit": rec["quota_limit"],
+                            "credits_remaining": rem,
+                        },
+                    )
+                    return
+
+                if self.path.startswith("/v1/signals/") and self.path.endswith("/evidence"):
+                    sid = self.path.split("/")[3]
+                    sig = server_ref.signals.get(sid)
+                    if not sig:
+                        self._send(404, {"detail": {"error": "signal_not_found", "message": "Not found"}})
+                        return
+                    self._send(
+                        200,
+                        {
+                            "signal_id": sid,
+                            "target": sig["target"],
+                            "credits_charged": 0,
+                            "evidence_count": 1,
+                            "evidence": sig["evidence"],
+                        },
+                    )
+                    return
+
+                self._send(404, {"detail": {"error": "not_found"}})
+
+            def do_POST(self) -> None:  # noqa: N802
+                body = self._read_json()
+
+                if self.path == "/v1/billing/trial":
+                    server_ref.keys[server_ref.trial_key] = {
+                        "tier": "trial",
+                        "quota_limit": 60,
+                        "used_count": 0,
+                    }
+                    self._send(
+                        201,
+                        {
+                            "status": "activated",
+                            "api_key": server_ref.trial_key,
+                            "tier": "trial",
+                            "quota": {
+                                "api_key_tier": "trial",
+                                "tier": "trial",
+                                "free_quota_limit": 60,
+                                "quota_limit": 60,
+                                "runs_used": 0,
+                                "remaining": 60,
+                            },
+                        },
+                    )
+                    return
+
+                if self.path == "/v1/billing/agent-checkout":
+                    plan = str(body.get("plan") or "")
+                    nonce_sha = str(body.get("nonce_sha256") or "")
+                    now = int(time.time())
+                    sid = f"cs_live_mocksession_{len(server_ref.pending_sessions) + 1:04d}"
+                    server_ref.pending_sessions[sid] = {
+                        "plan": plan,
+                        "nonce_sha256": nonce_sha,
+                        "created_at": now,
+                    }
+                    amt_map = {"starter_pack": 900, "growth_pack": 2900, "creator_pro": 3900}
+                    self._send(
+                        201,
+                        {
+                            "session_id": sid,
+                            "checkout_url": f"https://checkout.stripe.com/c/pay/{sid}",
+                            "plan": plan,
+                            "mode": "live",
+                            "amount_cents": amt_map.get(plan, 900),
+                            "currency": "usd",
+                            "created_at": now,
+                            "expires_at": now + 3600,
+                            "redeem_expires_at": now + 5400,
+                        },
+                    )
+                    return
+
+                if self.path == "/v1/billing/agent-redeem":
+                    sid = str(body.get("session_id") or "")
+                    nonce = str(body.get("nonce") or "")
+                    sess = server_ref.pending_sessions.get(sid)
+                    expected_hash = hashlib.sha256(nonce.encode("utf-8")).hexdigest()
+                    if not sess or sess["nonce_sha256"] != expected_hash:
+                        self._send(403, {"detail": {"error": "invalid_redemption_credentials"}})
+                        return
+                    if not server_ref.redeem_ready:
+                        self._send(202, {"status": "pending_payment"})
+                        return
+                    plan = sess["plan"]
+                    quota_map = {"starter_pack": 400, "growth_pack": 1500, "creator_pro": 3000}
+                    limit = quota_map.get(plan, 400)
+                    server_ref.keys[server_ref.paid_key] = {
+                        "tier": plan,
+                        "quota_limit": limit,
+                        "used_count": 0,
+                    }
+                    now = int(time.time())
+                    self._send(
+                        200,
+                        {
+                            "status": "activated",
+                            "api_key": server_ref.paid_key,
+                            "tier": plan,
+                            "plan": plan,
+                            "mode": "live",
+                            "quota_limit": limit,
+                            "quota_remaining": limit,
+                            "livemode": True,
+                            "is_sandbox": False,
+                            "session_id": sid,
+                            "claimed_at": now,
+                            "recovery_expires_at": now + 1800,
+                        },
+                    )
+                    return
+
+                if self.path == "/v1/signals":
+                    key = self.headers.get("X-API-Key", "")
+                    if server_ref.malformed_charge_secret:
+                        self._send(
+                            502,
+                            {
+                                "detail": {
+                                    "error": "signal_collection_failed",
+                                    "message": "failed",
+                                    "credits_charged": key,
+                                }
+                            },
+                        )
+                        return
+                    if server_ref.echo_secret_error:
+                        self._send(
+                            502,
+                            {
+                                "detail": {
+                                    "error": f"leaked_{key}",
+                                    "message": f"upstream failed with {key}",
+                                    "upgrade_hint": f"retry with {key}",
+                                }
+                            },
+                        )
+                        return
+                    rec = server_ref.keys.get(key)
+                    if not rec:
+                        self._send(401, {"detail": {"error": "unauthorized", "message": "Missing key"}})
+                        return
+                    include_x = bool(body.get("include_x"))
+                    refresh = bool(body.get("refresh"))
+                    target_raw = str(body.get("target") or "")
+                    if not include_x and not refresh and target_raw.strip().lstrip("@").lower() == "mrbeast":
+                        self._send(
+                            200,
+                            {
+                                "signal_id": "showcase_mrbeast",
+                                "target": "@MrBeast",
+                                "source_tier": "showcase",
+                                "showcase": True,
+                                "cached": True,
+                                "credits_charged": 0,
+                                "independent_sources_count": 5,
+                                "evidence_count": 8,
+                                "reputation_polarity": {"positive": 308, "neutral": 640, "negative": 213, "total_classified": 1161},
+                                "top_highlights": ["Verified @MrBeast 3-model consensus showcase"],
+                            },
+                        )
+                        return
+                    if include_x and rec["tier"] == "trial":
+                        self._send(
+                            402,
+                            {
+                                "detail": {
+                                    "error": "payment_required",
+                                    "code": "trial_x_forbidden",
+                                    "message": "Free trial keys cannot invoke live X calls.",
+                                    "upgrade_hint": "Call create_payment_link(plan='starter_pack').",
+                                    "credits_charged": 0,
+                                }
+                            },
+                        )
+                        return
+                    cost = 150 if include_x else 10
+                    rem_before = rec["quota_limit"] - rec["used_count"]
+                    if rem_before < cost:
+                        self._send(
+                            402,
+                            {
+                                "detail": {
+                                    "error": "quota_exceeded",
+                                    "message": f"Insufficient credits: need {cost} credits, have {rem_before} remaining.",
+                                }
+                            },
+                        )
+                        return
+                    rec["used_count"] += cost
+                    sid = f"sig_test_{len(server_ref.signals) + 1:04d}"
+                    server_ref.signals[sid] = {
+                        "target": target_raw,
+                        "evidence": [
+                            {
+                                "evidence_id": "ev_hn_101",
+                                "platform": "hackernews",
+                                "url": "https://news.ycombinator.com/item?id=101",
+                                "title": f"{target_raw} deep dive",
+                                "excerpt": f"Verified primary discussion about {target_raw}.",
+                                "purity": {"explicit_target_match": True, "self_authored": False, "body_citation_verified": True},
+                            }
+                        ],
+                    }
+                    rem = rec["quota_limit"] - rec["used_count"]
+                    self._send(
+                        201,
+                        {
+                            "signal_id": sid,
+                            "target": target_raw,
+                            "source_tier": "x_enriched" if include_x else "free_multi_silo",
+                            "include_x": include_x,
+                            "cached": False,
+                            "showcase": False,
+                            "credits_charged": cost,
+                            "independent_sources_count": 3,
+                            "evidence_count": 1,
+                            "reputation_polarity": {"positive": 1, "neutral": 0, "negative": 0, "total_classified": 1},
+                            "top_highlights": [f"Verified scan for {target_raw}"],
+                            "quota": {"tier": rec["tier"], "credits_used": rec["used_count"], "credits_remaining": rem},
+                        },
+                    )
+                    return
+
+                if self.path.startswith("/v1/signals/") and self.path.endswith("/brief"):
+                    key = self.headers.get("X-API-Key", "")
+                    rec = server_ref.keys.get(key)
+                    if not rec:
+                        self._send(401, {"detail": {"error": "unauthorized"}})
+                        return
+                    sid = self.path.split("/")[3]
+                    if sid not in server_ref.signals:
+                        self._send(404, {"detail": {"error": "signal_not_found"}})
+                        return
+                    if server_ref.unconfirmed_brief_502:
+                        self._send(
+                            502,
+                            {
+                                "detail": {
+                                    "error": "brief_generation_failed",
+                                    "message": "Stage-2 brief failed (refund unconfirmed).",
+                                    "credits_charged": 40,
+                                    "credits_refunded": 0,
+                                }
+                            },
+                        )
+                        return
+                    rem_before = rec["quota_limit"] - rec["used_count"]
+                    if rem_before < 40:
+                        self._send(
+                            402,
+                            {
+                                "detail": {
+                                    "error": "quota_exceeded",
+                                    "message": f"Insufficient credits: need 40 credits, have {rem_before} remaining.",
+                                }
+                            },
+                        )
+                        return
+                    rec["used_count"] += 40
+                    self._send(
+                        200,
+                        {
+                            "signal_id": sid,
+                            "target": server_ref.signals[sid]["target"],
+                            "cached": False,
+                            "credits_charged": 40,
+                            "brief": {
+                                "engine": "gemini-4-neon",
+                                "sponsor_opportunities": [
+                                    {
+                                        "brand_or_category": "Sony Alpha",
+                                        "fit_type": "production_fit",
+                                        "confidence": "high",
+                                        "rationale": "Camera gear workflow match",
+                                        "pitch_angle": "Sponsor blind lens test",
+                                        "evidence_ids": ["ev_hn_101"],
+                                    }
+                                ],
+                                "peer_and_comment_gaps": [],
+                                "reputation_polarity_summary": {"overall_stance": "positive", "trust_drivers": [], "risk_polarities": []},
+                                "cited_next_video_hooks": [],
+                            },
+                            "quota": {
+                                "tier": rec["tier"],
+                                "credits_used": rec["used_count"],
+                                "credits_remaining": rec["quota_limit"] - rec["used_count"],
+                            },
+                        },
+                    )
+                    return
+
+                self._send(404, {"detail": {"error": "not_found"}})
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        host, port = self.httpd.server_address
+        self.base_url = f"http://{host}:{port}"
+        self._thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+@pytest.fixture()
+def mock_b2a_server() -> _MockB2AServer:
+    srv = _MockB2AServer()
+    try:
+        yield srv
+    finally:
+        srv.close()
+
+
+def test_full_trial_cogs_firewall_30_credit_preservation_and_zero_copy_paste_activation(
+    mock_b2a_server: _MockB2AServer, tmp_path: Path
+) -> None:
+    cred_path = tmp_path / "vault" / "credentials.json"
+    opened_urls: list[str] = []
+
+    def fake_browser(url: str) -> bool:
+        opened_urls.append(url)
+        return True
+
+    client = CreatorSignalClient(
+        api_url=mock_b2a_server.base_url,
+        credentials_path=cred_path,
+        browser_opener=fake_browser,
+        allow_untrusted_issuer_auto_open=True,
+    )
+
+    # 1) Claim 60-credit free trial (0600 file permissions, no raw key returned)
+    trial = client.claim_free_trial(owner="pytest-agent")
+    assert trial["status"] == "activated"
+    assert trial["tier"] == "trial"
+    assert trial["quota_limit"] == 60
+    assert mock_b2a_server.trial_key not in json.dumps(trial)
+    assert stat.S_IMODE(os.stat(cred_path).st_mode) == 0o600
+
+    # 2) P2-9: Strict Python client validation rejects non-bool include_x and out-of-range max_x_posts
+    with pytest.raises(CreatorSignalApiError) as bad_x:
+        client.scan_signal("@MKBHD", include_x="false")  # type: ignore[arg-type]
+    assert bad_x.value.status_code == 400
+    with pytest.raises(CreatorSignalApiError) as bad_max:
+        client.scan_signal("@MKBHD", include_x=True, max_x_posts=250)
+    assert bad_max.value.status_code == 400
+
+    # 3) Trial key blocked on include_x=True with HTTP 402 (and NOT marked exhausted!)
+    with pytest.raises(CreatorSignalApiError) as exc_info:
+        client.scan_signal("@MKBHD", target_type="creator", include_x=True)
+    assert exc_info.value.status_code == 402
+    assert exc_info.value.error_code == "trial_x_forbidden"
+
+    # 4) P2-13: 30 credits left -> 40-credit brief fails with insufficient_credits WITHOUT sidelining key!
+    mock_b2a_server.keys[mock_b2a_server.trial_key]["used_count"] = 20  # 40 left -> scan (10) leaves 30!
+    partial = client.scan_signal("@MKBHD", target_type="creator", with_brief=True)
+    assert partial["signal_id"].startswith("sig_test_")
+    assert partial["scan_credits_charged"] == 10
+    assert partial["brief_credits_charged"] == 0
+    assert partial["total_credits_charged"] == 10
+    assert partial["brief_error"]["error"] == "insufficient_credits"
+    # Key MUST still be usable for 0-credit evidence read AND another 10-credit scan!
+    ev = client.get_evidence(partial["signal_id"])
+    assert ev["evidence_count"] == 1
+    second_scan = client.scan_signal("@Fireship", target_type="creator")
+    assert second_scan["credits_charged"] == 10
+
+    # 5) Zero-copy-paste Stripe Checkout (defaults to starter_pack $9 / 400 credits) -> auto-activates in same turn!
+    checkout_res = client.create_payment_link(open_browser=True, wait_seconds=5)
+    assert checkout_res["status"] == "activated"
+    assert checkout_res["tier"] == "starter_pack"
+    assert len(opened_urls) == 1
+    assert opened_urls[0].startswith("https://checkout.stripe.com/c/pay/cs_live_mocksession_")
+    assert mock_b2a_server.paid_key not in json.dumps(checkout_res)
+
+    # 6) Paid starter_pack key unlocks include_x=True (150 credits, max_x_posts=100)
+    paid_scan = client.scan_signal("AI coding agents", target_type="topic", include_x=True, max_x_posts=100)
+    assert paid_scan["source_tier"] == "x_enriched"
+    assert paid_scan["credits_charged"] == 150
+
+    # 7) Billing status returns masked key preview and live remaining credits (400 - 150 = 250)
+    status = client.get_billing_status(check_remote_quota=True)
+    assert status["configured"] is True
+    assert status["tier"] == "starter_pack"
+    assert status["quota"]["remaining"] == 250
+    assert mock_b2a_server.paid_key not in json.dumps(status)
+
+
+def test_p1_6_cli_api_url_override_isolation_and_p2_14_error_scrubbing(
+    mock_b2a_server: _MockB2AServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cred_path = tmp_path / "iso_vault" / "credentials.json"
+    ambient_secret = "cs_paid_ambient_secret_99998888"
+    monkeypatch.setenv("CREATORSIGNAL_API_KEY", ambient_secret)
+    monkeypatch.setenv("CREATORSIGNAL_CREDENTIALS_PATH", str(cred_path))
+    monkeypatch.delenv("CREATORSIGNAL_API_URL", raising=False)
+
+    # P1-6: Passing --api-url to an untrusted origin MUST NOT send ambient CREATORSIGNAL_API_KEY!
+    untrusted_client = CreatorSignalClient(api_url="https://fixture.invalid", credentials_path=cred_path)
+    resolved_key, resolved_origin, _meta = untrusted_client._resolve_auth()
+    assert resolved_key is None
+    assert resolved_origin == "https://fixture.invalid"
+
+    # P2-14: Echoed key in error, message, AND upgrade_hint is completely scrubbed on CLI stderr!
+    monkeypatch.setenv("CREATORSIGNAL_API_URL", mock_b2a_server.base_url)
+    mock_b2a_server.echo_secret_error = True
+    rc = b2a_cli.main(["signal", "@Fireship", "--json"])
+    assert rc == 1
+    stderr_text = capsys.readouterr().err
+    assert ambient_secret not in stderr_text
+    parsed_err = json.loads(stderr_text)
+    assert parsed_err["error"] == "upstream_error"
+    assert "[REDACTED]" in parsed_err["message"]
+    assert "[REDACTED]" in parsed_err["upgrade_hint"]
+
+
+def test_mcp_tools_strict_types_no_api_url_and_headless_zero_blind_block(
+    mock_b2a_server: _MockB2AServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cred_path = tmp_path / "mcp_vault" / "credentials.json"
+    monkeypatch.setenv("CREATORSIGNAL_API_URL", mock_b2a_server.base_url)
+    monkeypatch.setenv("CREATORSIGNAL_CREDENTIALS_PATH", str(cred_path))
+    monkeypatch.delenv("CREATORSIGNAL_API_KEY", raising=False)
+
+    # Security invariant: NONE of the 8 MCP tools expose an LLM-controlled `api_url` parameter
+    all_tools = [
+        mcp_server.scan_creator_signal,
+        mcp_server.scan_topic_signal,
+        mcp_server.get_signal_evidence,
+        mcp_server.generate_signal_brief,
+        mcp_server.claim_free_trial,
+        mcp_server.create_payment_link,
+        mcp_server.activate_paid_key,
+        mcp_server.get_billing_status,
+    ]
+    for fn in all_tools:
+        assert "api_url" not in inspect.signature(fn).parameters
+
+    # Strict bool/int validation rejects stringified booleans before any HTTP call
+    bad_bool = json.loads(mcp_server.scan_creator_signal("@MKBHD", include_x="true"))  # type: ignore[arg-type]
+    assert bad_bool["status"] == "error"
+
+    # Unauthenticated @MrBeast showcase works at 0 credits
+    mb = json.loads(mcp_server.scan_creator_signal("@MrBeast"))
+    assert mb["signal_id"] == "showcase_mrbeast"
+    assert mb["credits_charged"] == 0
+
+    # Claim 60-credit trial via MCP tool (masked preview only)
+    tr = json.loads(mcp_server.claim_free_trial())
+    assert tr["status"] == "activated"
+    assert tr["quota_limit"] == 60
+    assert mock_b2a_server.trial_key not in json.dumps(tr)
+
+    # Headless / PYTEST_CURRENT_TEST zero-blind-block checkout -> returns pending_payment immediately
+    mock_b2a_server.redeem_ready = False
+    t0 = time.monotonic()
+    link = json.loads(mcp_server.create_payment_link("growth_pack", open_browser=True, wait_seconds=30))
+    elapsed = time.monotonic() - t0
+    assert elapsed < 3.0
+    assert link["status"] == "pending_payment"
+    assert link["checkout_url"].startswith("https://checkout.stripe.com/c/pay/")
+
+    # Once payment settles, activate_paid_key redeems cleanly
+    mock_b2a_server.redeem_ready = True
+    act = json.loads(mcp_server.activate_paid_key(wait_seconds=5))
+    assert act["status"] == "activated"
+    assert act["tier"] == "growth_pack"
+    assert mock_b2a_server.paid_key not in json.dumps(act)
+
+    # Topic scan + evidence + brief + billing status via MCP
+    top = json.loads(mcp_server.scan_topic_signal("creator economy"))
+    assert top["credits_charged"] == 10
+    ev = json.loads(mcp_server.get_signal_evidence(top["signal_id"]))
+    assert ev["evidence_count"] == 1
+    br = json.loads(mcp_server.generate_signal_brief(top["signal_id"]))
+    assert br["credits_charged"] == 40
+    st = json.loads(mcp_server.get_billing_status())
+    assert st["tier"] == "growth_pack"
+
+
+def test_cli_surfaces_registry_metadata_wheel_skills_and_real_stdio_mcp(
+    mock_b2a_server: _MockB2AServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cred_path = tmp_path / "cli_vault" / "credentials.json"
+    monkeypatch.setenv("CREATORSIGNAL_API_URL", mock_b2a_server.base_url)
+    monkeypatch.setenv("CREATORSIGNAL_CREDENTIALS_PATH", str(cred_path))
+    monkeypatch.delenv("CREATORSIGNAL_API_KEY", raising=False)
+
+    # Standalone MIT CLI: billing trial + signal + evidence + root CLI
+    assert b2a_cli.main(["billing", "--json", "trial"]) == 0
+    out_trial = json.loads(capsys.readouterr().out)
+    assert out_trial["status"] == "activated"
+
+    assert b2a_cli.main(["signal", "@MrBeast", "--json"]) == 0
+    out_sig = json.loads(capsys.readouterr().out)
+    assert out_sig["signal_id"] == "showcase_mrbeast"
+
+    assert b2a_cli.main(["evidence", "showcase_mrbeast", "--json"]) == 0
+    out_ev = json.loads(capsys.readouterr().out)
+    assert out_ev["evidence_count"] == 1
+
+    # P1-8: Official MCP Registry server.json constraints (io.github.hendrixAIDev/creatorsignal, <=100 chars)
+    server_json = json.loads((REPO_ROOT / "server.json").read_text(encoding="utf-8"))
+    assert server_json["$schema"] == "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json"
+    assert server_json["name"] == "io.github.hendrixAIDev/creatorsignal"
+    assert len(server_json["description"]) <= 100
+    assert server_json["packages"][0]["identifier"] == "creatorsignal-mcp"
+
+    assert (REPO_ROOT / "agent-quickstart.md").is_file()
+    assert (REPO_ROOT / "glama.json").is_file()
+
+    # P1-7, P1-8, P2-15: Build clean wheel into temp dir, assert 4 skills + ownership marker,
+    # install into clean isolated venv, and run REAL bare `creatorsignal-mcp` stdio initialize + tools/list!
+    with tempfile.TemporaryDirectory(prefix="cs_wheel_test_") as td:
+        td_path = Path(td)
+        dist_dir = td_path / "dist"
+        subprocess.run(
+            ["uv", "build", "--wheel", "--out-dir", str(dist_dir)],
+            cwd=str(REPO_ROOT),
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        wheels = list(dist_dir.glob("creatorsignal_mcp-*.whl"))
+        assert len(wheels) == 1
+        whl = wheels[0]
+
+        with zipfile.ZipFile(whl, "r") as zf:
+            names = set(zf.namelist())
+            for skill in (
+                "creator-sponsor-intel",
+                "comment-gap-ideation",
+                "topic-radar",
+                "brand-sentiment-audit",
+            ):
+                assert f"creatorsignal_mcp/skills/{skill}/SKILL.md" in names
+            meta_name = next(n for n in names if n.endswith(".dist-info/METADATA"))
+            meta_text = zf.read(meta_name).decode("utf-8")
+            assert "<!-- mcp-name: io.github.hendrixAIDev/creatorsignal -->" in meta_text
+
+        venv_dir = td_path / "venv"
+        subprocess.run(["uv", "venv", "--python", "3.11", str(venv_dir)], check=True, capture_output=True, text=True)
+        subprocess.run(
+            ["uv", "pip", "install", "--python", str(venv_dir / "bin" / "python"), str(whl)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        mcp_bin = str(venv_dir / "bin" / "creatorsignal-mcp")
+
+        # 1) Verify `creatorsignal-mcp --version`
+        ver_proc = subprocess.run([mcp_bin, "--version"], check=True, capture_output=True, text=True)
+        assert ver_proc.stdout.strip() == "creatorsignal-mcp 0.1.0"
+
+        # 2) Verify BARE `creatorsignal-mcp` launches real MCP stdio server and lists all 8 tools!
+        init_req = json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "pytest-mcp-probe", "version": "1.0"},
+                },
+            }
+        )
+        inited_notif = json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
+        list_req = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+        stdin_payload = f"{init_req}\n{inited_notif}\n{list_req}\n"
+
+        proc = subprocess.run(
+            [mcp_bin],
+            input=stdin_payload,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=True,
+        )
+        lines = [json.loads(line) for line in proc.stdout.splitlines() if line.strip().startswith("{")]
+        init_resp = next(m for m in lines if m.get("id") == 1)
+        assert init_resp["result"]["serverInfo"]["name"] == "creatorsignal-mcp"
+        tools_resp = next(m for m in lines if m.get("id") == 2)
+        tool_names = {t["name"] for t in tools_resp["result"]["tools"]}
+        assert tool_names == {
+            "scan_creator_signal",
+            "scan_topic_signal",
+            "get_signal_evidence",
+            "generate_signal_brief",
+            "claim_free_trial",
+            "create_payment_link",
+            "activate_paid_key",
+            "get_billing_status",
+        }
+        for t in tools_resp["result"]["tools"]:
+            props = t.get("inputSchema", {}).get("properties", {})
+            assert "api_url" not in props
+
+
+def test_stage2d_p2_13_charge_uncertainty_zero_balance_reads_p2_14_malformed_charge_and_copy_alignment(
+    mock_b2a_server: _MockB2AServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cred_path = tmp_path / "s2d_vault" / "credentials.json"
+    monkeypatch.setenv("CREATORSIGNAL_API_URL", mock_b2a_server.base_url)
+    monkeypatch.setenv("CREATORSIGNAL_CREDENTIALS_PATH", str(cred_path))
+    monkeypatch.delenv("CREATORSIGNAL_API_KEY", raising=False)
+
+    client = CreatorSignalClient(api_url=mock_b2a_server.base_url, credentials_path=cred_path)
+    client.claim_free_trial(owner="s2d-tester")
+
+    # P2-13: Brief 502 with unconfirmed refund (`credits_charged: 40, credits_refunded: 0`) propagates total=50 & refund_unconfirmed=True
+    mock_b2a_server.unconfirmed_brief_502 = True
+    uncertain = client.scan_signal("@Fireship", with_brief=True)
+    assert uncertain["scan_credits_charged"] == 10
+    assert uncertain["brief_credits_charged"] == 40
+    assert uncertain["total_credits_charged"] == 50
+    assert uncertain["refund_unconfirmed"] is True
+    assert uncertain["signal_id"].startswith("sig_test_")
+    mock_b2a_server.unconfirmed_brief_502 = False
+
+    # P2-13: Even when key reaches 0 remaining credits (marked exhausted), 0-credit owner evidence read STILL works!
+    client.billing.mark_key_exhausted(mock_b2a_server.trial_key, mock_b2a_server.base_url)
+    ev_zero = client.get_evidence(uncertain["signal_id"])
+    assert ev_zero["evidence_count"] == 1
+
+    # P2-14: Malformed non-int credits_charged echoing raw key -> clean JSON error, ZERO secret or ValueError traceback on stderr!
+    leaked_key = "cs_paid_echoed_in_charge_99997777"
+    monkeypatch.setenv("CREATORSIGNAL_API_KEY", leaked_key)
+    mock_b2a_server.malformed_charge_secret = True
+    rc = b2a_cli.main(["signal", "@Fireship", "--json"])
+    assert rc == 1
+    err_out = capsys.readouterr().err
+    assert leaked_key not in err_out
+    assert "ValueError" not in err_out
+    assert json.loads(err_out)["error"] == "malformed_upstream_response"
+    mock_b2a_server.malformed_charge_secret = False
+
+    # Copy alignment: assert 60 free credits + all 3 paid plans (starter_pack, growth_pack, creator_pro) & zero stale "50 free"
+    parser = b2a_cli.build_parser()
+    sig_help = parser._subparsers._group_actions[0].choices["signal"].format_help()  # type: ignore[union-attr]
+    assert "starter_pack" in sig_help and "growth_pack" in sig_help and "creator_pro" in sig_help
+    assert "10-100" in sig_help
+
+    scan_doc = mcp_server.scan_creator_signal.__doc__ or ""
+    assert "60" in scan_doc and "starter_pack" in scan_doc and "growth_pack" in scan_doc and "creator_pro" in scan_doc
+    assert "100% non-expiring" not in scan_doc
+
+    for rel in (
+        "creatorsignal_mcp/client.py",
+        "creatorsignal_mcp/cli.py",
+        "creatorsignal_mcp/mcp_server.py",
+        "skills/creator-sponsor-intel/SKILL.md",
+        "skills/comment-gap-ideation/SKILL.md",
+        "skills/topic-radar/SKILL.md",
+        "skills/brand-sentiment-audit/SKILL.md",
+    ):
+        txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert "50 free" not in txt.lower(), f"Stale '50 free' copy found in {rel}"
+        assert "50-credit" not in txt.lower(), f"Stale '50-credit' copy found in {rel}"
+

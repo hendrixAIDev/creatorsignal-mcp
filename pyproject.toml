@@ -1,0 +1,32 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "creatorsignal-mcp"
+version = "0.1.0"
+description = "Cross-silo creator & topic intelligence CLI, MCP server, and agent skills with primary-URL verification."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+keywords = ["mcp", "mcp-server", "creator-economy", "youtube", "social-listening", "agent-skills", "ai-agents"]
+dependencies = [
+    "mcp>=1.6,<2",
+    "pydantic>=2.9.0",
+]
+
+[project.urls]
+Homepage = "https://creatorsignal.pages.dev"
+Documentation = "https://creatorsignal.pages.dev/agent-quickstart.md"
+Repository = "https://github.com/hendrixAIDev/creatorsignal-mcp"
+Issues = "https://github.com/hendrixAIDev/creatorsignal-mcp/issues"
+
+[project.scripts]
+creatorsignal = "creatorsignal_mcp.cli:main"
+creatorsignal-mcp = "creatorsignal_mcp.mcp_server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["creatorsignal_mcp"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"skills" = "creatorsignal_mcp/skills"
