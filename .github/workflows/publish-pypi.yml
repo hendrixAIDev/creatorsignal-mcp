@@ -272,6 +272,7 @@ jobs:
                   "get_signal_evidence",
                   "scan_creator_signal",
                   "scan_topic_signal",
+                  "submit_feedback",
               ]
               if tools != expected_tools:
                   raise SystemExit(f"Unexpected MCP tools: {tools} (expected {expected_tools})")
