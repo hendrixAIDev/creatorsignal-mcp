@@ -9,15 +9,15 @@ Use this workflow when a creator, talent manager, or agency asks: *"Which net-ne
 
 ## Steps
 1. **Verify Credits / Trial (`0` credits)**:
-   - Call `get_billing_status()`. If unconfigured, call `claim_free_trial()` (60 free non-expiring credits = 1 test scan + 1 complete `10+40` report). If you already minted a key on `creatorsignal.pages.dev`, save it locally with `creatorsignal billing set-key <YOUR_KEY>`.
-2. **Run Cross-Silo Creator Scan (`10` credits; `0` credits for `@MrBeast` showcase)**:
-   - Call `scan_creator_signal(handle="<@creator>", include_x=False)`.
-   - Inspect `silo_counts`, `silo_status`, `independent_silos_count`, and `independent_sources_count`.
-   - Only enable `include_x=True` (`150` credits, paid plans only, server-capped `<=100` X posts) when the user explicitly requests live X discourse and holds a paid `starter_pack` ($9), `growth_pack` ($29), or `creator_pro` ($39/mo) key.
+   - Call `check_balance()` (local stdio MCP: `get_billing_status()`). If unauthenticated, call `mint_free_trial()` (local stdio: `claim_free_trial()`) for 60 free non-expiring credits (`1` test scan + `1` complete `10+40` report), or preview `$0` output with `showcase_report()`.
+2. **Run Cross-Silo Creator & Sponsor Scan (`10` credits; `0` credits for `@MrBeast` showcase)**:
+   - Call `scan_creator(handle="<@creator>", include_x=false)` (local stdio: `scan_creator_signal`) and optionally `sponsor_radar(query="<brand or category> sponsor")` to inspect competitor brand integrations.
+   - Inspect `silo_counts`, `silo_status`, `independent_silos_count`, `independent_sources_count`, and the returned primary proof URLs.
+   - Only enable `include_x=true` (`150` credits, paid plans only, server-capped `<=100` X posts) when the user explicitly requests live X discourse and holds a paid `starter_pack` ($9), `growth_pack` ($29), or `creator_pro` ($39/mo) key (upgrade via `upgrade_credits` / local stdio `create_payment_link`).
 3. **Synthesize Stage-2 Evidence-Grounded Brief (`40` credits)**:
-   - Call `generate_signal_brief(signal_id="<signal_id>")` and inspect `brief.sponsor_opportunities` (each card includes inline clickable `evidence_urls` plus `evidence_ids`).
-4. **Pull Verbatim Primary-URL Evidence (`0` additional credits)**:
-   - Call `get_signal_evidence(signal_id="<signal_id>")` whenever you need full verbatim `excerpt`, `author`, `engagement`, or `purity.self_authored` context for any cited `evidence_id`.
+   - Call `deep_brief(signal_id="<signal_id>")` (local stdio: `generate_signal_brief`) and inspect `sponsor_opportunities` (each card includes inline clickable `evidence_urls` plus `evidence_ids`).
+4. **Pull Additional Verbatim Primary-URL Evidence (`0` additional credits)**:
+   - Remote `scan_creator` / `sponsor_radar` include top verified proof URLs inline; on local stdio MCP, call `get_signal_evidence(signal_id="<signal_id>")` when full verbatim excerpts are needed.
 5. **Deliver Structured Pitch Output**:
    - Separate **`audience_demand`** (explicit viewer pull) from **`production_fit`** (format/logistics alignment).
    - Never pitch house ventures, disclosed active partners, or negative-sentiment brands.

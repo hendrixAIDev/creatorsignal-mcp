@@ -727,7 +727,7 @@ def test_cli_surfaces_registry_metadata_wheel_skills_and_real_stdio_mcp(
 
         # 1) Verify `creatorsignal-mcp --version`
         ver_proc = subprocess.run([mcp_bin, "--version"], check=True, capture_output=True, text=True)
-        assert ver_proc.stdout.strip() == "creatorsignal-mcp 0.1.1"
+        assert ver_proc.stdout.strip() == "creatorsignal-mcp 0.1.2"
 
         # 2) Verify BARE `creatorsignal-mcp` launches real MCP stdio server and lists all 8 tools
         #    (keep stdin open until id=2 arrives to avoid EOF race before tools/list flushes)
@@ -770,7 +770,7 @@ def test_cli_surfaces_registry_metadata_wheel_skills_and_real_stdio_mcp(
                         break
             assert init_resp is not None, f"Missing initialize response; stderr={proc.stderr.read()!r}"
             assert init_resp["result"]["serverInfo"]["name"] == "creatorsignal-mcp"
-            assert init_resp["result"]["serverInfo"]["version"] == "0.1.1"
+            assert init_resp["result"]["serverInfo"]["version"] == "0.1.2"
 
             proc.stdin.write(f"{inited_notif}\n{list_req}\n")
             proc.stdin.flush()
@@ -1024,3 +1024,13 @@ def test_phase2_ux_brief_timeout_set_key_429_recovery_tty_skills_and_full_brief_
     assert json.loads(prompt_out)["status"] == "saved"
 
 
+
+
+def test_claude_plugin_manifest_and_mcp_json() -> None:
+    plugin = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
+    assert plugin["name"] == "creatorsignal"
+    assert plugin["version"] == "0.1.2"
+    assert plugin["license"] == "MIT"
+    mcp_cfg = json.loads((REPO_ROOT / ".mcp.json").read_text(encoding="utf-8"))
+    assert mcp_cfg["mcpServers"]["creatorsignal"]["type"] == "http"
+    assert mcp_cfg["mcpServers"]["creatorsignal"]["url"] == "https://creatorsignal-b2a-api.hendrix-ai-dev.workers.dev/mcp"

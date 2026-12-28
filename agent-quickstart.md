@@ -1,8 +1,29 @@
 # CreatorSignal B2A — Agent Quickstart
 
-> Cross-silo creator & topic intelligence API (YouTube videos & viewer comments × Google News RSS × Hacker News × Apple Podcasts × Wikipedia × optional bounded X Discourse) with deterministic primary-URL purity verification and zero-copy-paste Stripe billing.
+> Cross-silo creator, sponsorship, and topic intelligence API & Remote MCP Connector (YouTube videos & viewer comments × Google News RSS × Hacker News × Podcasts iTunes/fyyd.de × Wikipedia × optional bounded X Discourse) with deterministic primary-URL purity verification, Zero-Waste auto-refunds, and zero-copy-paste Stripe billing.
 
-## 1. Install (Zero Setup)
+## 1. Claude Web / ChatGPT / Claude Desktop (No Code — 20 Seconds)
+
+### Claude Web (`claude.ai`) — 1-Click Remote MCP Connector
+1. In **claude.ai**, click **`+` → Connectors → Add custom connector**.
+2. Paste the Remote MCP URL:
+   ```text
+   https://creatorsignal-b2a-api.hendrix-ai-dev.workers.dev/mcp
+   ```
+3. Click **Connect** — supports 1-click OAuth 2.1 + PKCE `S256` (mint 60 free trial credits instantly, $0 / no card), zero-auth `$0` showcase discovery, or direct keyed URLs (`https://creatorsignal-b2a-api.hendrix-ai-dev.workers.dev/mcp/k/<YOUR_CS_KEY>`).
+4. Optional **Claude Web Skill Pack (`.zip`)**: download [`creatorsignal-claude-skill.zip`](https://creatorsignal.pages.dev/downloads/creatorsignal-claude-skill.zip) and upload via **`claude.ai` → Settings → Capabilities → Skills → Upload skill**.
+
+### Claude Desktop — 1-Click `.mcpb` Desktop Extension (Zero Python / `uv` / `npm`)
+1. Download [`creatorsignal.mcpb`](https://creatorsignal.pages.dev/downloads/creatorsignal.mcpb) and double-click to install in Claude Desktop.
+2. Leave the API key field blank for instant `$0` showcase + 60-credit free trial minting, or paste your `cs_...` key (stored natively in your OS Keychain).
+
+### ChatGPT Custom GPT Actions — OpenAPI 3.1.0
+- **OpenAPI Schema URL:** `https://creatorsignal-b2a-api.hendrix-ai-dev.workers.dev/openapi.json`
+- **Authentication:** Select **API Key → Bearer** and paste a `cs_...` key (use OAuth 2.1 + PKCE `S256` for ChatGPT & Claude MCP Connectors).
+- **Privacy Policy:** `https://creatorsignal.pages.dev/privacy`
+- **Terms of Service:** `https://creatorsignal.pages.dev/terms`
+
+## 2. Install Local CLI & Stdio MCP Server (MIT — Claude Code / Cursor / Codex)
 ```bash
 uvx creatorsignal-mcp --version
 # Or install into your environment:
@@ -11,7 +32,6 @@ pip install creatorsignal-mcp
 uvx --from git+https://github.com/hendrixAIDev/creatorsignal-mcp creatorsignal-mcp --version
 ```
 
-## 2. Configure MCP Server (Claude Code / Cursor / Codex)
 ```json
 {
   "mcpServers": {
@@ -23,23 +43,23 @@ uvx --from git+https://github.com/hendrixAIDev/creatorsignal-mcp creatorsignal-m
 }
 ```
 
-## 3. Install Bundled Agent Skills
+## 3. Install Bundled Agent Skills (Claude Code / Cursor / Codex)
 Install all 4 `SKILL.md` workflows (`creator-sponsor-intel`, `comment-gap-ideation`, `topic-radar`, `brand-sentiment-audit`) into `~/.claude/skills` (or pass `--target ~/.cursor/skills`):
 ```bash
 uvx --from creatorsignal-mcp creatorsignal skills install
 ```
 
-## 4. Available MCP Tools
-| Tool | Credits | Purpose |
+## 4. Available Remote MCP Tools (8 Tools)
+| Remote MCP Tool | Credits | Purpose |
 | --- | ---: | --- |
-| `claim_free_trial` | 0 | Mint a 60-credit non-expiring salted-IP `cs_trial_*` key into `~/.creatorsignal/credentials.json` |
-| `scan_creator_signal` | 0 / 10 / 150 | Multi-silo creator scan (`@MrBeast` showcase = 0; standard = 10; paid `include_x=true` = 150, cap `<=100` X posts) |
-| `scan_topic_signal` | 0 / 10 / 150 | Cross-silo topic/trend corroboration across YouTube × News × HN × Podcasts × Wiki × optional X |
-| `get_signal_evidence` | 0 | Retrieve verified primary-URL excerpts, source IDs, purity flags, and corroboration counts |
-| `generate_signal_brief` | 40 | Stage-2 `gemini-4-neon` structured brief (`audience_demand` vs `production_fit` sponsors, gaps, polarity, hooks + inline `evidence_urls`) |
-| `create_payment_link` | 0 | Auto-open Stripe Checkout (`starter_pack` $9 default / `growth_pack` $29 / `creator_pro` $39/mo) & auto-activate |
-| `activate_paid_key` | 0 | Redeem pending Stripe Checkout session into local vault (masked key previews only) |
-| `get_billing_status` | 0 | Inspect active tier, masked key preview, pending checkouts, and live credit balance |
+| `showcase_report` | 0 | Instant verified `@MrBeast` 3-model consensus proof (8 live HTTP-200 citations; no auth required) |
+| `scan_creator` | 0 / 10 / 150 | Multi-silo creator audit (`@MrBeast` showcase = 0; standard = 10; paid `include_x=true` = 150, cap `<=100` X posts) |
+| `sponsor_radar` | 10 / 150 | Discover active brand sponsorships, creator integrations, and podcast ad reads with clickable proof URLs |
+| `topic_radar` | 10 / 150 | Cross-platform topic/trend conversation radar surfacing viewer questions, polarity, and momentum |
+| `deep_brief` | 40 | Flagship `gemini-4-neon` strategic brief (`audience_demand` vs `production_fit` sponsors, gaps, polarity, hooks + 100% inline `evidence_urls`) |
+| `mint_free_trial` | 0 | Mint a 60-credit non-expiring trial key ($0, no card) + 1-click `/mcp/k/<key>` Connector URL |
+| `check_balance` | 0 | Inspect remaining credit balance, bonus credits, tier, and X-silo eligibility |
+| `upgrade_credits` | 0 | Generate 1-click Stripe Checkout URL (`starter_pack` $9/400 default, `growth_pack` $29/1,500, `creator_pro` $39/mo/3,000) or redeem unauthenticated checkout |
 
 ## 5. CLI Usage
 ```bash
@@ -59,9 +79,10 @@ creatorsignal billing checkout creator_pro   # $39/mo / 3,000 monthly credits
 creatorsignal billing activate
 ```
 
-## 6. Locked Pricing Lineup & Credit Firewall
-- **Free Trial (`cs_trial_*`)**: **60 non-expiring credits** (`$0`, no card; 1 test scan + 1 complete `10+40` custom report; `include_x: true` hard-blocked with `HTTP 402`).
+## 6. Locked Pricing Lineup & Zero-Waste Credit Firewall
+- **Free Trial (`cs_trial_*`)**: **60 non-expiring credits** (`$0`, no card; 1 forgiving test scan + 1 complete `10+40` custom report; `include_x: true` hard-blocked with `HTTP 402`).
 - **Starter Pack (Default, `starter_pack`)**: **$9.00** one-time -> **400 non-expiring credits** (`cs_paid_*`).
 - **Growth Pack (`growth_pack`)**: **$29.00** one-time -> **1,500 non-expiring credits** (`cs_paid_*`).
-- **Pro Subscription (`creator_pro`)**: **$39.00/mo** recurring -> **3,000 credits/month** (`cs_pro_*`).
+- **Pro Subscription (`creator_pro`)**: **$39.00/mo** recurring -> **3,000 credits/month** (`cs_pro_*`). Stacked one-time credit packs are stored as non-expiring bonus credits protected across monthly renewals.
 - Failed upstream fetches or empty purity-verified results are **atomically refunded (`0` credits charged)**.
+- LLM docs: [`/llms.txt`](https://creatorsignal.pages.dev/llms.txt) · [`/llms-full.txt`](https://creatorsignal.pages.dev/llms-full.txt) · [`/privacy`](https://creatorsignal.pages.dev/privacy) · [`/terms`](https://creatorsignal.pages.dev/terms)

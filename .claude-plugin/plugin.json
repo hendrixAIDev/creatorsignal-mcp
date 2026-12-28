@@ -1,0 +1,15 @@
+{
+  "name": "creatorsignal",
+  "version": "0.1.2",
+  "description": "Cross-silo creator audits, brand sponsor radar, audience comment-gap mining, and evidence-cited strategic briefs across YouTube, podcasts, Google News, Hacker News, Wikipedia, and optional paid X discourse.",
+  "author": {
+    "name": "Hendrix AI Dev",
+    "email": "hendrix.ai.dev@gmail.com",
+    "url": "https://creatorsignal.pages.dev"
+  },
+  "homepage": "https://creatorsignal.pages.dev",
+  "repository": "https://github.com/hendrixAIDev/creatorsignal-mcp",
+  "license": "MIT",
+  "mcpServers": "./.mcp.json",
+  "skills": "./skills"
+}
