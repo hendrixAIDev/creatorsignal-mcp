@@ -741,7 +741,7 @@ def test_cli_surfaces_registry_metadata_wheel_skills_and_real_stdio_mcp(
 
         # 1) Verify `creatorsignal-mcp --version`
         ver_proc = subprocess.run([mcp_bin, "--version"], check=True, capture_output=True, text=True)
-        assert ver_proc.stdout.strip() == "creatorsignal-mcp 0.1.3"
+        assert ver_proc.stdout.strip() == "creatorsignal-mcp 0.1.4"
 
         # 2) Verify BARE `creatorsignal-mcp` launches real MCP stdio server and lists all 9 tools
         #    (keep stdin open until id=2 arrives to avoid EOF race before tools/list flushes)
@@ -784,7 +784,7 @@ def test_cli_surfaces_registry_metadata_wheel_skills_and_real_stdio_mcp(
                         break
             assert init_resp is not None, f"Missing initialize response; stderr={proc.stderr.read()!r}"
             assert init_resp["result"]["serverInfo"]["name"] == "creatorsignal-mcp"
-            assert init_resp["result"]["serverInfo"]["version"] == "0.1.3"
+            assert init_resp["result"]["serverInfo"]["version"] == "0.1.4"
 
             proc.stdin.write(f"{inited_notif}\n{list_req}\n")
             proc.stdin.flush()
@@ -1044,7 +1044,7 @@ def test_phase2_ux_brief_timeout_set_key_429_recovery_tty_skills_and_full_brief_
 def test_claude_plugin_manifest_and_mcp_json() -> None:
     plugin = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
     assert plugin["name"] == "creatorsignal"
-    assert plugin["version"] == "0.1.3"
+    assert plugin["version"] == "0.1.4"
     assert plugin["license"] == "MIT"
     mcp_cfg = json.loads((REPO_ROOT / ".mcp.json").read_text(encoding="utf-8"))
     assert mcp_cfg["mcpServers"]["creatorsignal"]["type"] == "http"
@@ -1081,7 +1081,7 @@ def test_feedback_cli_mcp_and_local_scrubbing(
     sub1 = mock_b2a_server.feedback_submissions[0]
     assert mock_b2a_server.feedback_auth_headers[0] == ""
     assert sub1["surface"] == "cli"
-    assert sub1["version"] == "0.1.3"
+    assert sub1["version"] == "0.1.4"
     assert "cs_trial_secret1234567890" not in sub1["message"]
     assert "alice@example.com" not in sub1["message"]
     assert "/Users/hendrix" not in sub1["message"]

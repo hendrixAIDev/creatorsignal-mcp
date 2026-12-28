@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
+import os
 import platform
 import shutil
 import sys
@@ -16,6 +17,7 @@ from .agent_billing_client import AgentBillingError
 from .client import (
     CreatorSignalApiError,
     CreatorSignalClient,
+    DEFAULT_PLAN,
     TRIAL_429_RECOVERY_HINT,
     VALID_FEEDBACK_KINDS,
     VALID_PLANS,
@@ -28,10 +30,21 @@ BUNDLED_SKILLS = (
     "brand-sentiment-audit",
 )
 
+UPGRADEABLE_402_ERRORS = frozenset(
+    {
+        "payment_required",
+        "trial_x_forbidden",
+        "trial_x_brief_forbidden",
+        "quota_exceeded",
+        "insufficient_credits",
+    }
+)
+
 CLI_UPGRADE_HINT = (
     "Upgrade via CLI: `creatorsignal billing checkout starter_pack` ($9 for 400 non-expiring credits, default), "
     "`creatorsignal billing checkout growth_pack` ($29 for 1,500 non-expiring credits), or "
-    "`creatorsignal billing checkout creator_pro` ($39/mo for 3,000 monthly credits)."
+    "`creatorsignal billing checkout creator_pro` ($39/mo for 3,000 monthly credits) — "
+    "or re-run with `--auto-upgrade` for zero-copy-paste checkout and same-turn auto-resume."
 )
 
 
@@ -114,6 +127,19 @@ def _emit_brief_sections(brief: Dict[str, Any]) -> None:
             print(f"    {proof}")
 
 
+def _format_remaining_credits(data: Dict[str, Any]) -> str:
+    quota = data.get("quota") if isinstance(data.get("quota"), dict) else None
+    if not quota:
+        return ""
+    rem = quota.get("credits_remaining", quota.get("remaining"))
+    lim = quota.get("credits_limit", quota.get("quota_limit"))
+    if isinstance(rem, int) and isinstance(lim, int):
+        return f" remaining={rem}/{lim}"
+    if isinstance(rem, int):
+        return f" remaining={rem}"
+    return ""
+
+
 def _emit(data: Any, *, as_json: bool) -> None:
     if as_json:
         print(json.dumps(data, indent=2, ensure_ascii=False))
@@ -132,9 +158,10 @@ def _emit(data: Any, *, as_json: bool) -> None:
             return
         if "signal_id" in data and "brief" in data and "source_tier" not in data:
             brief = data["brief"] or {}
+            rem_part = _format_remaining_credits(data)
             print(
                 f"[CreatorSignal Brief] signal={data['signal_id']} target={data.get('target', '')} "
-                f"engine={brief.get('engine')} credits={data.get('credits_charged')}"
+                f"engine={brief.get('engine')} credits={data.get('credits_charged')}{rem_part}"
             )
             if isinstance(brief, dict):
                 _emit_brief_sections(brief)
@@ -152,9 +179,10 @@ def _emit(data: Any, *, as_json: bool) -> None:
             )
             silos = data.get("independent_silos_count")
             silo_part = f" silos={silos}" if silos is not None else ""
+            rem_part = _format_remaining_credits(data)
             print(
                 f"[CreatorSignal] id={data['signal_id']} target={data.get('target')} "
-                f"tier={data.get('source_tier')} {cost_str} "
+                f"tier={data.get('source_tier')} {cost_str}{rem_part} "
                 f"evidence={data.get('evidence_count')} sources={data.get('independent_sources_count')}{silo_part} "
                 f"polarity=+{pol.get('positive', 0)}/~{pol.get('neutral', 0)}/-{pol.get('negative', 0)}"
             )
@@ -187,18 +215,164 @@ def _locate_bundled_skills_dir() -> Path:
     )
 
 
+def _is_interactive_tty() -> bool:
+    if (os.environ.get("CI") or "").strip().lower() in ("1", "true", "yes"):
+        return False
+    if (os.environ.get("PYTEST_CURRENT_TEST") or "").strip():
+        return False
+    return bool(sys.stdin.isatty() and sys.stderr.isatty())
+
+
+def _select_plan_for_auto_upgrade(args: argparse.Namespace, error_message: str) -> Optional[str]:
+    """Return a user-consented plan for zero-copy-paste checkout + same-turn auto-resume, or None."""
+    if getattr(args, "auto_upgrade", False):
+        plan = str(getattr(args, "upgrade_plan", DEFAULT_PLAN) or DEFAULT_PLAN)
+        return plan if plan in VALID_PLANS else DEFAULT_PLAN
+
+    # Never pop unsolicited Stripe Checkout in --json, CI, or non-interactive pipes
+    if getattr(args, "json", False) or not _is_interactive_tty():
+        return None
+
+    print(f"\n[CreatorSignal 402] {error_message}", file=sys.stderr, flush=True)
+    print(
+        "Upgrade now & auto-resume this exact command in the same turn?\n"
+        "  [1] Starter Pack — $9 one-time (400 non-expiring credits, default)\n"
+        "  [2] Growth Pack  — $29 one-time (1,500 non-expiring credits)\n"
+        "  [3] Creator Pro  — $39/mo (3,000 monthly credits)\n"
+        "  [N] Cancel",
+        file=sys.stderr,
+        flush=True,
+    )
+    try:
+        sys.stderr.write("Choose [1/2/3/N]: ")
+        sys.stderr.flush()
+        choice = sys.stdin.readline().strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return None
+    if choice in ("1", "y", "yes", "starter", "starter_pack"):
+        return "starter_pack"
+    if choice in ("2", "growth", "growth_pack"):
+        return "growth_pack"
+    if choice in ("3", "pro", "creator_pro"):
+        return "creator_pro"
+    return None
+
+
+def _resolve_wait_seconds(args: argparse.Namespace) -> int:
+    """P2-4: Preserve explicit `--wait-seconds 0` instead of treating 0 as falsy."""
+    raw = getattr(args, "wait_seconds", None)
+    return 90 if raw is None else int(raw)
+
+
+def _run_checkout_for_same_turn_resume(
+    client: CreatorSignalClient,
+    plan: str,
+    *,
+    wait_seconds: int = 90,
+    quiet: bool = False,
+) -> Optional[Dict[str, Any]]:
+    if not quiet:
+        print(
+            f"Opening Stripe Checkout for {plan} and polling for instant activation (up to {wait_seconds}s)...",
+            file=sys.stderr,
+            flush=True,
+        )
+    res = client.create_payment_link(
+        plan=plan,
+        open_browser=True,
+        wait_seconds=wait_seconds,
+        wait_only_if_browser_opened=True,
+    )
+    if res.get("status") == "activated":
+        if not quiet:
+            print(
+                f"Payment confirmed ({res.get('tier')}, {res.get('key_preview')}) — resuming your command automatically...",
+                file=sys.stderr,
+                flush=True,
+            )
+        return res
+    # Always print checkout_url notice to stderr (including in --json mode, keeping stdout pure JSON!)
+    if res.get("checkout_url"):
+        print(
+            f"Complete Stripe Checkout in your browser: {res['checkout_url']}\n"
+            f"Then run `creatorsignal billing activate` or re-run your command.",
+            file=sys.stderr,
+            flush=True,
+        )
+    return None
+
+
 def _cmd_signal(args: argparse.Namespace) -> int:
     client = CreatorSignalClient(api_url=args.api_url)
     if args.brief and not args.json:
         print("Generating Stage-2 AI Deep Brief (typically 10-25s)...", file=sys.stderr, flush=True)
-    res = client.scan_signal(
-        args.target,
-        target_type=args.target_type,
-        include_x=args.include_x,
-        max_x_posts=args.max_x_posts,
-        refresh=args.refresh,
-        with_brief=args.brief,
-    )
+    try:
+        res = client.scan_signal(
+            args.target,
+            target_type=args.target_type,
+            include_x=args.include_x,
+            max_x_posts=args.max_x_posts,
+            refresh=args.refresh,
+            with_brief=args.brief,
+        )
+    except CreatorSignalApiError as exc:
+        if exc.status_code == 402 and exc.error_code in UPGRADEABLE_402_ERRORS:
+            chosen_plan = _select_plan_for_auto_upgrade(args, str(exc))
+            if chosen_plan:
+                activated = _run_checkout_for_same_turn_resume(
+                    client,
+                    chosen_plan,
+                    wait_seconds=_resolve_wait_seconds(args),
+                    quiet=bool(args.json),
+                )
+                if activated:
+                    res = client.scan_signal(
+                        args.target,
+                        target_type=args.target_type,
+                        include_x=args.include_x,
+                        max_x_posts=args.max_x_posts,
+                        refresh=args.refresh,
+                        with_brief=args.brief,
+                    )
+                    res["auto_upgraded"] = True
+                    res["auto_upgraded_tier"] = activated.get("tier")
+                else:
+                    raise
+            else:
+                raise
+        else:
+            raise
+
+    # Zero-recompute state preservation: if Stage-1 scan succeeded and ONLY Stage-2 brief hit 402,
+    # auto-upgrade and resume ONLY `generate_brief(signal_id)` without re-running or re-charging Stage 1!
+    brief_err = res.get("brief_error") if isinstance(res, dict) else None
+    if (
+        isinstance(brief_err, dict)
+        and brief_err.get("status_code") == 402
+        and brief_err.get("error") in UPGRADEABLE_402_ERRORS
+        and isinstance(res.get("signal_id"), str)
+    ):
+        chosen_plan = _select_plan_for_auto_upgrade(args, str(brief_err.get("message") or "Insufficient credits for Deep Brief."))
+        if chosen_plan:
+            activated = _run_checkout_for_same_turn_resume(
+                client,
+                chosen_plan,
+                wait_seconds=int(getattr(args, "wait_seconds", 90) or 90),
+                quiet=bool(args.json),
+            )
+            if activated:
+                brief_res = client.generate_brief(res["signal_id"])
+                res.pop("brief_error", None)
+                res["brief"] = brief_res.get("brief")
+                b_cost = int(brief_res.get("credits_charged") or 0)
+                s_cost = int(res.get("scan_credits_charged") or 0)
+                res["brief_credits_charged"] = b_cost
+                res["total_credits_charged"] = s_cost + b_cost
+                if "quota" in brief_res:
+                    res["quota"] = brief_res["quota"]
+                res["auto_upgraded"] = True
+                res["auto_upgraded_tier"] = activated.get("tier")
+
     _emit(res, as_json=args.json)
     return 0
 
@@ -214,7 +388,28 @@ def _cmd_brief(args: argparse.Namespace) -> int:
     client = CreatorSignalClient(api_url=args.api_url)
     if not args.json:
         print("Generating Stage-2 AI Deep Brief (typically 10-25s)...", file=sys.stderr, flush=True)
-    res = client.generate_brief(args.signal_id)
+    try:
+        res = client.generate_brief(args.signal_id)
+    except CreatorSignalApiError as exc:
+        if exc.status_code == 402 and exc.error_code in UPGRADEABLE_402_ERRORS:
+            chosen_plan = _select_plan_for_auto_upgrade(args, str(exc))
+            if chosen_plan:
+                activated = _run_checkout_for_same_turn_resume(
+                    client,
+                    chosen_plan,
+                    wait_seconds=_resolve_wait_seconds(args),
+                    quiet=bool(args.json),
+                )
+                if activated:
+                    res = client.generate_brief(args.signal_id)
+                    res["auto_upgraded"] = True
+                    res["auto_upgraded_tier"] = activated.get("tier")
+                else:
+                    raise
+            else:
+                raise
+        else:
+            raise
     _emit(res, as_json=args.json)
     return 0
 
@@ -349,6 +544,23 @@ def register_b2a_subcommands(sub: argparse._SubParsersAction) -> None:
     p_sig.add_argument("--max-x-posts", type=int, default=None, help="Requested X posts (10-100)")
     p_sig.add_argument("--brief", action="store_true", help="Also generate Stage-2 gemini-4-neon structured brief (+40 credits)")
     p_sig.add_argument("--refresh", action="store_true", help="Bypass cached snapshot/showcase replay")
+    p_sig.add_argument(
+        "--auto-upgrade",
+        action="store_true",
+        help="On 402 Payment Required, open Stripe Checkout, poll for instant activation, and auto-resume in the same turn",
+    )
+    p_sig.add_argument(
+        "--upgrade-plan",
+        choices=list(VALID_PLANS),
+        default=DEFAULT_PLAN,
+        help="Plan to purchase when --auto-upgrade triggers (default: starter_pack)",
+    )
+    p_sig.add_argument(
+        "--wait-seconds",
+        type=int,
+        default=90,
+        help="Seconds to poll Stripe activation when auto-upgrading (default: 90)",
+    )
     p_sig.add_argument("--api-url", default=None, help="Optional CreatorSignal API target URL override")
     p_sig.add_argument("--json", action="store_true", help="Emit JSON output")
     p_sig.set_defaults(func=_cmd_signal)
@@ -361,6 +573,23 @@ def register_b2a_subcommands(sub: argparse._SubParsersAction) -> None:
 
     p_br = sub.add_parser("brief", help="Generate Stage-2 gemini-4-neon evidence-grounded brief for a signal ID (40 credits; 0 credits showcase/cached)")
     p_br.add_argument("signal_id", help="Signal ID")
+    p_br.add_argument(
+        "--auto-upgrade",
+        action="store_true",
+        help="On 402 Payment Required, open Stripe Checkout, poll for instant activation, and auto-resume in the same turn",
+    )
+    p_br.add_argument(
+        "--upgrade-plan",
+        choices=list(VALID_PLANS),
+        default=DEFAULT_PLAN,
+        help="Plan to purchase when --auto-upgrade triggers (default: starter_pack)",
+    )
+    p_br.add_argument(
+        "--wait-seconds",
+        type=int,
+        default=90,
+        help="Seconds to poll Stripe activation when auto-upgrading (default: 90)",
+    )
     p_br.add_argument("--api-url", default=None, help="Optional CreatorSignal API target URL override")
     p_br.add_argument("--json", action="store_true", help="Emit JSON output")
     p_br.set_defaults(func=_cmd_brief)

@@ -232,15 +232,15 @@ ALLOWED_API_ERROR_CODES = frozenset(
 )
 
 AGENT_UPGRADE_HINT = (
-    "Ask the user to choose starter_pack ($9 for 400 non-expiring credits, default), "
-    "growth_pack ($29 for 1,500 non-expiring credits), or creator_pro ($39/mo for 3,000 credits/month), "
-    "then call MCP tool create_payment_link(plan='starter_pack' | 'growth_pack' | 'creator_pro', "
-    "open_browser=True, wait_seconds=90) to open Stripe Checkout directly and auto-activate the key with zero copy-paste."
+    "Available plans: starter_pack ($9 for 400 non-expiring credits, default), "
+    "growth_pack ($29 for 1,500 non-expiring credits), or creator_pro ($39/mo for 3,000 credits/month). "
+    "After user confirmation, call MCP tool create_payment_link(plan='starter_pack' | 'growth_pack' | 'creator_pro', "
+    "open_browser=True, wait_seconds=90) to open Stripe Checkout and auto-activate the paid key with zero copy-paste."
 )
 
 TRIAL_429_RECOVERY_HINT = (
-    "Already minted a key on creatorsignal.pages.dev? Save it locally with: "
-    "creatorsignal billing set-key <YOUR_KEY> (or export CREATORSIGNAL_API_KEY=<YOUR_KEY>) — "
+    "Already minted a key on creatorsignal.pages.dev? Save it securely via stdin with: "
+    "creatorsignal billing set-key --stdin (or export CREATORSIGNAL_API_KEY=<YOUR_KEY>) — "
     "or upgrade via: creatorsignal billing checkout starter_pack"
 )
 
