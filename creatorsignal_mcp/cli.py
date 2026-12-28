@@ -542,7 +542,7 @@ def register_b2a_subcommands(sub: argparse._SubParsersAction) -> None:
         help="Include bounded live X discourse merge (paid plans starter_pack/growth_pack/creator_pro only, 150 credits, 10-100 posts)",
     )
     p_sig.add_argument("--max-x-posts", type=int, default=None, help="Requested X posts (10-100)")
-    p_sig.add_argument("--brief", action="store_true", help="Also generate Stage-2 gemini-4-neon structured brief (+40 credits)")
+    p_sig.add_argument("--brief", action="store_true", help="Also generate Stage-2 structured brief written by Google Gemini AI models operated by Google (+40 credits)")
     p_sig.add_argument("--refresh", action="store_true", help="Bypass cached snapshot/showcase replay")
     p_sig.add_argument(
         "--auto-upgrade",
@@ -571,7 +571,7 @@ def register_b2a_subcommands(sub: argparse._SubParsersAction) -> None:
     p_ev.add_argument("--json", action="store_true", help="Emit JSON output")
     p_ev.set_defaults(func=_cmd_evidence)
 
-    p_br = sub.add_parser("brief", help="Generate Stage-2 gemini-4-neon evidence-grounded brief for a signal ID (40 credits; 0 credits showcase/cached)")
+    p_br = sub.add_parser("brief", help="Generate Stage-2 evidence-grounded brief written by Google Gemini AI models operated by Google for a signal ID (40 credits; 0 credits showcase/cached)")
     p_br.add_argument("signal_id", help="Signal ID")
     p_br.add_argument(
         "--auto-upgrade",

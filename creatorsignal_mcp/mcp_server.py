@@ -165,7 +165,7 @@ def get_signal_evidence(signal_id: str) -> str:
     ),
 )
 def generate_signal_brief(signal_id: str) -> str:
-    """Synthesize a Stage-2 gemini-4-neon evidence-grounded brief for a stored signal_id (40 credits; 0 credits for showcase or cached replay).
+    """Synthesize a cited cross-platform sponsor-fit, audience buying-intent, and retention brief written by Google Gemini AI models operated by Google using real YouTube, podcast, and X evidence for a stored signal_id (40 credits; 0 credits for showcase or cached replay).
 
     Returns audience_demand and production_fit sponsor cards, peer and comment gaps, reputation polarity summary,
     and cited next-video hooks grounded in stored primary evidence IDs with inline evidence_urls.

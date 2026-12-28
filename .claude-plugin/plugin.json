@@ -1,7 +1,7 @@
 {
   "name": "creatorsignal",
   "version": "0.1.5",
-  "description": "Cross-silo creator audits, brand sponsor radar, audience comment-gap mining, and evidence-cited strategic briefs across YouTube, podcasts, Google News, Hacker News, Wikipedia, and optional paid X discourse.",
+  "description": "Cross-silo creator audits, brand sponsor radar, audience comment-gap mining, and evidence-cited strategic briefs written by Google Gemini AI models operated by Google across YouTube, podcasts, Google News, Hacker News, Wikipedia, and optional paid X discourse.",
   "author": {
     "name": "Hendrix AI Dev",
     "email": "hendrix.ai.dev@gmail.com",

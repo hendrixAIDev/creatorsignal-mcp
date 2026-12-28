@@ -56,11 +56,11 @@ uvx --from creatorsignal-mcp creatorsignal skills install
 ## 4. Available Remote MCP Tools (9 Tools)
 | Remote MCP Tool | Credits | Purpose |
 | --- | ---: | --- |
-| `showcase_report` | 0 | Instant verified `@MrBeast` 3-model consensus proof (8 live HTTP-200 citations; no auth required) |
+| `showcase_report` | 0 | Deterministic pre-verified `@MrBeast` showcase report & example brief written by Google Gemini AI models operated by Google (8 live HTTP-200 citations; no auth required) |
 | `scan_creator` | 0 / 10 / 150 | Multi-silo creator audit (`@MrBeast` showcase = 0; standard = 10; paid `include_x=true` = 150, cap `<=100` X posts) |
 | `sponsor_radar` | 10 / 150 | Discover active brand sponsorships, creator integrations, and podcast ad reads with clickable proof URLs |
 | `topic_radar` | 10 / 150 | Cross-platform topic/trend conversation radar surfacing viewer questions, polarity, and momentum |
-| `deep_brief` | 40 | Flagship `gemini-4-neon` strategic brief (`audience_demand` vs `production_fit` sponsors, gaps, polarity, hooks + 100% inline `evidence_urls`) |
+| `deep_brief` | 40 | Cited sponsor-fit, audience buying-intent, and retention brief written by Google Gemini AI models operated by Google (`audience_demand` vs `production_fit` sponsors, gaps, polarity, hooks + 100% inline `evidence_urls`) |
 | `mint_free_trial` | 0 | Mint a 60-credit non-expiring trial key ($0, no card) + 1-click `/mcp/k/<key>` Connector URL |
 | `check_balance` | 0 | Inspect remaining credit balance, bonus credits, tier, and X-silo eligibility |
 | `upgrade_credits` | 0 | Generate 1-click Stripe Checkout URL (`starter_pack` $9/400 default, `growth_pack` $29/1,500, `creator_pro` $39/mo/3,000) or redeem unauthenticated checkout |

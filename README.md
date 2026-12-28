@@ -12,7 +12,7 @@ Cross-silo creator, sponsorship, and topic intelligence **Remote MCP Connector**
 - **Claude Web Skill Pack (`.zip`):** [`creatorsignal-claude-skill.zip`](https://creatorsignal.pages.dev/downloads/creatorsignal-claude-skill.zip) (`Settings → Capabilities → Skills → Upload skill`)
 - **ChatGPT Custom GPT Action (OpenAPI 3.1.0):** `https://creatorsignal-b2a-api.hendrix-ai-dev.workers.dev/openapi.json` ([Privacy](https://creatorsignal.pages.dev/privacy) · [Terms](https://creatorsignal.pages.dev/terms))
 
-## Quickstart (CLI & Local Stdio MCP — `v0.1.5`)
+## Quickstart (Standalone CLI — `v0.1.5`)
 
 ```bash
 # Run via uvx without global install
@@ -28,12 +28,12 @@ uvx --from creatorsignal-mcp creatorsignal billing trial
 # Pipe from clipboard into the 0600 local vault (zero shell-history exposure):
 pbpaste | uvx --from creatorsignal-mcp creatorsignal billing set-key --stdin
 
-# 2. Replay the verified @MrBeast 3-model consensus showcase (0 credits)
+# 2. Replay the verified @MrBeast showcase report & brief written by Google Gemini AI models operated by Google (0 credits)
 creatorsignal signal @MrBeast --json
 creatorsignal evidence showcase_mrbeast --json
 creatorsignal brief showcase_mrbeast
 
-# 3. Scan any creator or topic across free silos (10 credits) + Stage-2 AI brief (+40 credits)
+# 3. Scan any creator or topic across free silos (10 credits) + Stage-2 brief written by Google Gemini AI models operated by Google (+40 credits)
 creatorsignal signal "AI coding agents" --brief
 
 # 4. Same-turn auto-upgrade on HTTP 402 (opens Stripe Checkout, polls activation, auto-resumes):
@@ -55,24 +55,22 @@ creatorsignal feedback "Add podcast chapter timestamps" --kind feature
 - **Trial-to-Paid Key Reconciliation:** `POST /v1/billing/reconcile-key` merges an existing trial key into a paid account without losing remaining trial credits or signal history.
 - **Product Feedback (`$0`, 0 credits):** `POST /v1/feedback`, MCP tool `submit_feedback`, or CLI `creatorsignal feedback`.
 
-## MCP Configuration (Claude Code / Cursor / Codex)
+## MCP Configuration (Declared Remote MCP Server)
+
+The plugin manifest (`.claude-plugin/plugin.json` -> `.mcp.json`) connects directly to the CreatorSignal Remote MCP server:
 
 ```json
 {
   "mcpServers": {
     "creatorsignal": {
-      "command": "uvx",
-      "args": ["creatorsignal-mcp"]
+      "type": "http",
+      "url": "https://creatorsignal-b2a-api.hendrix-ai-dev.workers.dev/mcp"
     }
   }
 }
 ```
 
-Or add directly in Claude Code:
-
-```bash
-claude mcp add creatorsignal -- uvx creatorsignal-mcp
-```
+Strategic briefs (`deep_brief`) and showcase briefs (`showcase_report`) are written by **Google Gemini AI models operated by Google** using real YouTube, podcast, news, Hacker News, Wikipedia, and optional X evidence.
 
 ## Install Included Agent Skills (`skills/`)
 
