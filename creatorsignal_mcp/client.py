@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 import socket
 import time
@@ -29,6 +31,153 @@ _SIGNAL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 _API_KEY_RE = re.compile(r"^cs_[a-z]+_[A-Za-z0-9_-]{8,}$")
 DEFAULT_TIMEOUT_SEC = 35.0
 DEFAULT_BRIEF_TIMEOUT_SEC = 120.0
+
+VALID_FEEDBACK_KINDS = ("bug", "ux", "feature", "praise", "error_report")
+VALID_FEEDBACK_SURFACES = ("web", "cli", "mcp", "connector")
+MAX_FEEDBACK_MESSAGE_CHARS = 2000
+MAX_FEEDBACK_CONTEXT_CHARS = 2000
+MAX_FEEDBACK_CONTEXT_DEPTH = 3
+MAX_FEEDBACK_CONTEXT_KEYS = 20
+MAX_FEEDBACK_ALIAS_CHARS = 64
+_IDEMPOTENCY_KEY_RE = re.compile(r"^[A-Za-z0-9_:-]{1,80}$")
+_SENSITIVE_FEEDBACK_KEY_RE = re.compile(
+    r"token|secret|api_?key|password|authorization|cookie|session|email|phone|mobile|bearer",
+    re.IGNORECASE,
+)
+_FORBIDDEN_FEEDBACK_CONTEXT_KEYS = frozenset({"__proto__", "constructor", "prototype"})
+_FB_BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/-]+=*", re.IGNORECASE)
+_FB_MCP_KEY_PATH_RE = re.compile(r"/(mcp|sse)/k/[^/\s\"'?#]+", re.IGNORECASE)
+_FB_QUERY_SECRET_RE = re.compile(r"([?&](?:api_?key|token|secret|password|code|sig)=)[^&\s\"']+", re.IGNORECASE)
+_FB_PREFIX_KEY_RE = re.compile(r"\b(?:cs|cso|csr|rg|lr|sk|pk|rk|whsec)_(?:live|test|[A-Za-z0-9])[A-Za-z0-9_-]{10,}\b")
+_FB_SK_DASH_KEY_RE = re.compile(r"\bsk-(?:proj|ant)-[A-Za-z0-9_-]{10,}\b")
+_FB_GOOGLE_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b")
+_FB_GITHUB_KEY_RE = re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{20,}\b")
+_FB_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_FB_US_PHONE_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:\+?1[\s.-]?)?(?:\(\d{3}\)[\s.-]?|\d{3}[\s.-])\d{3}[\s.-]\d{4}(?![A-Za-z0-9_-])"
+)
+_FB_CN_PHONE_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:\+?86[\s.-]?)?1[3-9]\d[\s.-]?\d{4}[\s.-]?\d{4}(?![A-Za-z0-9_-])"
+)
+_FB_E164_PHONE_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])\+[1-9]\d{0,3}(?:[\s.-]?\(?\d{1,4}\)?){2,5}(?![A-Za-z0-9_-])"
+)
+_FB_HOME_PATH_RE = re.compile(r"/(?:Users|home)/[^/\s\"'\\]+(?=/|$|\s|[\"'])")
+_FB_WIN_HOME_PATH_RE = re.compile(r"[A-Za-z]:\\Users\\[^\\\s\"']+(?=\\|$|\s|[\"'])")
+
+
+def scrub_feedback_text(raw: str) -> str:
+    """Scrub secrets, emails, phone numbers, and local home paths before sending feedback."""
+    text = str(raw or "")
+    text = _FB_BEARER_RE.sub("Bearer [REDACTED]", text)
+    text = _FB_MCP_KEY_PATH_RE.sub(r"/\1/k/[REDACTED]", text)
+    text = _FB_QUERY_SECRET_RE.sub(r"\1[REDACTED]", text)
+    text = _FB_PREFIX_KEY_RE.sub("[REDACTED_KEY]", text)
+    text = _FB_SK_DASH_KEY_RE.sub("[REDACTED_KEY]", text)
+    text = _FB_GOOGLE_KEY_RE.sub("[REDACTED_KEY]", text)
+    text = _FB_GITHUB_KEY_RE.sub("[REDACTED_KEY]", text)
+    text = _FB_EMAIL_RE.sub("[EMAIL_REDACTED]", text)
+    text = _FB_US_PHONE_RE.sub("[PHONE_REDACTED]", text)
+    text = _FB_CN_PHONE_RE.sub("[PHONE_REDACTED]", text)
+
+    def _replace_e164(m: re.Match[str]) -> str:
+        digits = re.sub(r"\D", "", m.group(0))
+        return "[PHONE_REDACTED]" if 8 <= len(digits) <= 15 else m.group(0)
+
+    text = _FB_E164_PHONE_RE.sub(_replace_e164, text)
+    text = _FB_HOME_PATH_RE.sub("~", text)
+    text = _FB_WIN_HOME_PATH_RE.sub("~", text)
+    return text
+
+
+def sanitize_feedback_context(context: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate and scrub a feedback context dict (keys AND values) to match Worker contract."""
+    if not isinstance(context, dict):
+        raise CreatorSignalApiError(
+            "context must be a JSON object.",
+            status_code=400,
+            error_code="invalid_context",
+        )
+    key_counter = [0]
+
+    def _sanitize_val(val: Any, depth: int) -> Any:
+        if val is None or isinstance(val, bool):
+            return val
+        if isinstance(val, (int, float)):
+            return val
+        if isinstance(val, str):
+            return scrub_feedback_text(val)
+        if isinstance(val, list):
+            if depth >= MAX_FEEDBACK_CONTEXT_DEPTH:
+                raise CreatorSignalApiError(
+                    f"context exceeds max depth of {MAX_FEEDBACK_CONTEXT_DEPTH}.",
+                    status_code=400,
+                    error_code="invalid_context",
+                )
+            return [_sanitize_val(item, depth + 1) for item in val]
+        if isinstance(val, dict):
+            if depth >= MAX_FEEDBACK_CONTEXT_DEPTH:
+                raise CreatorSignalApiError(
+                    f"context exceeds max depth of {MAX_FEEDBACK_CONTEXT_DEPTH}.",
+                    status_code=400,
+                    error_code="invalid_context",
+                )
+            return _sanitize_obj(val, depth + 1)
+        return scrub_feedback_text(str(val))
+
+    def _sanitize_obj(obj: Dict[str, Any], depth: int) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        for orig_k, orig_v in obj.items():
+            key_counter[0] += 1
+            if key_counter[0] > MAX_FEEDBACK_CONTEXT_KEYS:
+                raise CreatorSignalApiError(
+                    f"context exceeds max of {MAX_FEEDBACK_CONTEXT_KEYS} keys.",
+                    status_code=400,
+                    error_code="invalid_context",
+                )
+            orig_key_str = str(orig_k)
+            if orig_key_str in _FORBIDDEN_FEEDBACK_CONTEXT_KEYS:
+                continue
+            base_key = scrub_feedback_text(orig_key_str)[:128] or "key"
+            if base_key in _FORBIDDEN_FEEDBACK_CONTEXT_KEYS:
+                continue
+            final_key = base_key
+            suffix = 2
+            while final_key in out:
+                final_key = f"{base_key}_{suffix}"
+                suffix += 1
+            if _SENSITIVE_FEEDBACK_KEY_RE.search(orig_key_str):
+                out[final_key] = "[REDACTED]"
+            else:
+                out[final_key] = _sanitize_val(orig_v, depth)
+        return out
+
+    raw_len = len(json.dumps(context, ensure_ascii=False))
+    if raw_len > MAX_FEEDBACK_CONTEXT_CHARS:
+        raise CreatorSignalApiError(
+            f"context exceeds {MAX_FEEDBACK_CONTEXT_CHARS} serialized characters.",
+            status_code=400,
+            error_code="context_too_large",
+        )
+
+    sanitized = _sanitize_obj(context, 1)
+    if len(json.dumps(sanitized, ensure_ascii=False)) > MAX_FEEDBACK_CONTEXT_CHARS:
+        clamped: Dict[str, Any] = {}
+        for k, v in sanitized.items():
+            cand = v[:160] if isinstance(v, str) and len(v) > 160 else v
+            clamped[k] = cand
+            if len(json.dumps(clamped, ensure_ascii=False)) > MAX_FEEDBACK_CONTEXT_CHARS:
+                if isinstance(cand, str):
+                    trimmed = cand
+                    while trimmed and len(json.dumps(clamped, ensure_ascii=False)) > MAX_FEEDBACK_CONTEXT_CHARS:
+                        trimmed = trimmed[: len(trimmed) // 2]
+                        clamped[k] = trimmed
+                    if len(json.dumps(clamped, ensure_ascii=False)) > MAX_FEEDBACK_CONTEXT_CHARS:
+                        del clamped[k]
+                else:
+                    del clamped[k]
+        sanitized = clamped
+    return sanitized
 
 ALLOWED_API_ERROR_CODES = frozenset(
     {
@@ -63,6 +212,18 @@ ALLOWED_API_ERROR_CODES = frozenset(
         "billing_not_configured",
         "missing_client_ip",
         "rate_limit_exceeded",
+        "forbidden_origin",
+        "unsupported_media_type",
+        "invalid_kind",
+        "invalid_surface",
+        "invalid_message",
+        "invalid_version",
+        "invalid_author_alias",
+        "invalid_idempotency_key",
+        "invalid_context",
+        "context_too_large",
+        "feedback_relay_unconfigured",
+        "feedback_relay_failed",
         "network_error",
         "malformed_upstream_response",
         "internal_error",
@@ -665,3 +826,134 @@ class CreatorSignalClient:
                 if "credits_remaining" in normalized_q:
                     res["credits_remaining"] = normalized_q["credits_remaining"]
         return self.redact(res)
+
+    def _resolve_public_api_url(self) -> str:
+        if self.explicit_api_url:
+            return self.explicit_api_url
+        env_url = os.environ.get("CREATORSIGNAL_API_URL", "").strip()
+        if env_url:
+            return normalize_issuer_origin(env_url)
+        try:
+            vault = self.billing.read_vault()
+            vault_url = vault.get("api_url")
+            if isinstance(vault_url, str) and vault_url.strip():
+                return normalize_issuer_origin(vault_url.strip())
+        except Exception:
+            pass
+        return self.billing.default_api_url
+
+    def submit_feedback(
+        self,
+        message: str,
+        *,
+        kind: str = "bug",
+        surface: str = "cli",
+        author_alias: Optional[str] = None,
+        context: Optional[Dict[str, Any]] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Scrub and submit product feedback or sanitized error diagnostics ($0, 0 credits, no auth required)."""
+        if not isinstance(message, str) or not message.strip():
+            raise CreatorSignalApiError(
+                "Feedback message must be a non-empty string.",
+                status_code=400,
+                error_code="invalid_message",
+            )
+        clean_kind = str(kind or "bug").strip()
+        if clean_kind not in VALID_FEEDBACK_KINDS:
+            raise CreatorSignalApiError(
+                f"kind must be one of: {', '.join(VALID_FEEDBACK_KINDS)}.",
+                status_code=400,
+                error_code="invalid_kind",
+            )
+        clean_surface = str(surface or "cli").strip()
+        if clean_surface not in VALID_FEEDBACK_SURFACES:
+            raise CreatorSignalApiError(
+                f"surface must be one of: {', '.join(VALID_FEEDBACK_SURFACES)}.",
+                status_code=400,
+                error_code="invalid_surface",
+            )
+
+        raw_message = message.strip()
+        if len(raw_message) > MAX_FEEDBACK_MESSAGE_CHARS:
+            raise CreatorSignalApiError(
+                f"Feedback message must be <= {MAX_FEEDBACK_MESSAGE_CHARS} characters.",
+                status_code=400,
+                error_code="invalid_message",
+            )
+        known = self._known_secrets()
+        scrubbed_message = scrub_feedback_text(self.billing.redact_text(raw_message, known))[
+            :MAX_FEEDBACK_MESSAGE_CHARS
+        ]
+
+        scrubbed_alias: Optional[str] = None
+        if author_alias is not None:
+            if not isinstance(author_alias, str):
+                raise CreatorSignalApiError(
+                    "author_alias must be a string.",
+                    status_code=400,
+                    error_code="invalid_author_alias",
+                )
+            a_trim = author_alias.strip()
+            if len(a_trim) > MAX_FEEDBACK_ALIAS_CHARS:
+                raise CreatorSignalApiError(
+                    f"author_alias must be <= {MAX_FEEDBACK_ALIAS_CHARS} characters.",
+                    status_code=400,
+                    error_code="invalid_author_alias",
+                )
+            if a_trim:
+                scrubbed_alias = scrub_feedback_text(self.billing.redact_text(a_trim, known))[
+                    :MAX_FEEDBACK_ALIAS_CHARS
+                ]
+
+        clean_idem: Optional[str] = None
+        if idempotency_key is not None:
+            if not isinstance(idempotency_key, str) or not _IDEMPOTENCY_KEY_RE.match(idempotency_key.strip()):
+                raise CreatorSignalApiError(
+                    "idempotency_key must be 1 to 80 alphanumeric, '-', '_', or ':' characters.",
+                    status_code=400,
+                    error_code="invalid_idempotency_key",
+                )
+            raw_idem = idempotency_key.strip()
+            if scrub_feedback_text(self.billing.redact_text(raw_idem, known)) != raw_idem:
+                digest = hashlib.sha256(f"cs_feedback_idem_v1:{raw_idem}".encode("utf-8")).hexdigest()[:32]
+                clean_idem = f"h_{digest}"
+            else:
+                clean_idem = raw_idem
+
+        sanitized_context: Dict[str, Any] = {}
+        if context is not None:
+            redacted_ctx = self.billing.redact_payload(context, known)
+            if not isinstance(redacted_ctx, dict):
+                raise CreatorSignalApiError(
+                    "context must be a JSON object.",
+                    status_code=400,
+                    error_code="invalid_context",
+                )
+            sanitized_context = sanitize_feedback_context(redacted_ctx)
+
+        payload: Dict[str, Any] = {
+            "kind": clean_kind,
+            "surface": clean_surface,
+            "version": __version__,
+            "message": scrubbed_message,
+            "context": sanitized_context,
+        }
+        if scrubbed_alias:
+            payload["author_alias"] = scrubbed_alias
+        if clean_idem:
+            payload["idempotency_key"] = clean_idem
+
+        api_url = self._resolve_public_api_url()
+        status, data = self._request_json(
+            "POST",
+            "/v1/feedback",
+            api_key=None,
+            api_url=api_url,
+            payload=payload,
+        )
+        if status != 200 or not data.get("ok"):
+            self._raise_for_api_error(status, data, api_key=None, api_url=api_url)
+        out = dict(data)
+        out.setdefault("credits_charged", 0)
+        return self.redact(out)

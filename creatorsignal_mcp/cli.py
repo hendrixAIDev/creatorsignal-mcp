@@ -1,10 +1,11 @@
-"""Thin CLI surface for CreatorSignal B2A (creatorsignal signal|evidence|brief|billing|skills|mcp)."""
+"""Thin CLI surface for CreatorSignal B2A (creatorsignal signal|evidence|brief|billing|feedback|skills|mcp)."""
 
 from __future__ import annotations
 
 import argparse
 import getpass
 import json
+import platform
 import shutil
 import sys
 from pathlib import Path
@@ -12,7 +13,13 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from . import __version__
 from .agent_billing_client import AgentBillingError
-from .client import CreatorSignalApiError, CreatorSignalClient, TRIAL_429_RECOVERY_HINT, VALID_PLANS
+from .client import (
+    CreatorSignalApiError,
+    CreatorSignalClient,
+    TRIAL_429_RECOVERY_HINT,
+    VALID_FEEDBACK_KINDS,
+    VALID_PLANS,
+)
 
 BUNDLED_SKILLS = (
     "creator-sponsor-intel",
@@ -290,6 +297,31 @@ def _cmd_skills(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_feedback(args: argparse.Namespace) -> int:
+    client = CreatorSignalClient(api_url=args.api_url)
+    ctx: Dict[str, Any] = {
+        "os": platform.system(),
+        "arch": platform.machine(),
+    }
+    if args.command_ctx:
+        ctx["command"] = args.command_ctx
+    if args.error_code:
+        ctx["error_code"] = args.error_code
+    res = client.submit_feedback(
+        args.message,
+        kind=args.kind,
+        surface="cli",
+        author_alias=args.alias,
+        context=ctx,
+        idempotency_key=args.idempotency_key,
+    )
+    if args.json:
+        _emit(res, as_json=True)
+    else:
+        print(f"Feedback submitted to CreatorSignal inbox (id: {res.get('id', 'received')})")
+    return 0
+
+
 def _cmd_mcp(_args: argparse.Namespace) -> int:
     from .mcp_server import run_mcp_server
 
@@ -388,6 +420,25 @@ def register_b2a_subcommands(sub: argparse._SubParsersAction) -> None:
     p_sinst.add_argument("--target", default="~/.claude/skills", help="Destination skills directory (default: ~/.claude/skills)")
     p_sinst.add_argument("--json", action="store_true", help="Emit JSON output")
     p_sinst.set_defaults(func=_cmd_skills)
+
+    p_fb = sub.add_parser(
+        "feedback",
+        help="Submit product feedback, UX friction, feature requests, or sanitized error reports ($0, 0 credits)",
+    )
+    p_fb.add_argument("message", help="Feedback message or error description (max 2000 chars; secrets/emails/phones auto-scrubbed)")
+    p_fb.add_argument(
+        "--kind",
+        choices=list(VALID_FEEDBACK_KINDS),
+        default="bug",
+        help="Feedback category (default: bug)",
+    )
+    p_fb.add_argument("--command", dest="command_ctx", default=None, help="Optional CLI command context")
+    p_fb.add_argument("--error-code", dest="error_code", default=None, help="Optional error code context")
+    p_fb.add_argument("--alias", default=None, help="Optional non-PII handle or first name (no email)")
+    p_fb.add_argument("--idempotency-key", dest="idempotency_key", default=None, help="Optional idempotency key")
+    p_fb.add_argument("--api-url", default=None, help="Optional CreatorSignal API target URL override")
+    p_fb.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_fb.set_defaults(func=_cmd_feedback)
 
     p_mcp = sub.add_parser("mcp", help="Run the CreatorSignal MCP server over stdio")
     p_mcp.set_defaults(func=_cmd_mcp)

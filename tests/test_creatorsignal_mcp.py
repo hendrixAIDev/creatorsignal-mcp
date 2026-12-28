@@ -34,6 +34,8 @@ class _MockB2AServer:
         self.keys: Dict[str, Dict[str, Any]] = {}
         self.pending_sessions: Dict[str, Dict[str, Any]] = {}
         self.signals: Dict[str, Dict[str, Any]] = {}
+        self.feedback_submissions: list[Dict[str, Any]] = []
+        self.feedback_auth_headers: list[str] = []
         self.redeem_ready = True
         self.echo_secret_error = False
         self.malformed_charge_secret = False
@@ -253,6 +255,18 @@ class _MockB2AServer:
                             "recovery_expires_at": now + 1800,
                         },
                     )
+                    return
+
+                if self.path == "/v1/feedback":
+                    server_ref.feedback_submissions.append(body)
+                    server_ref.feedback_auth_headers.append(
+                        str(self.headers.get("Authorization") or self.headers.get("X-API-Key") or "")
+                    )
+                    if not isinstance(body.get("message"), str) or not body["message"].strip():
+                        self._send(400, {"error": "invalid_message", "message": "Message is required."})
+                        return
+                    fb_id = f"creator-signal:mock-{len(server_ref.feedback_submissions)}"
+                    self._send(200, {"ok": True, "id": fb_id, "status": "received"})
                     return
 
                 if self.path == "/v1/signals":
@@ -727,9 +741,9 @@ def test_cli_surfaces_registry_metadata_wheel_skills_and_real_stdio_mcp(
 
         # 1) Verify `creatorsignal-mcp --version`
         ver_proc = subprocess.run([mcp_bin, "--version"], check=True, capture_output=True, text=True)
-        assert ver_proc.stdout.strip() == "creatorsignal-mcp 0.1.2"
+        assert ver_proc.stdout.strip() == "creatorsignal-mcp 0.1.3"
 
-        # 2) Verify BARE `creatorsignal-mcp` launches real MCP stdio server and lists all 8 tools
+        # 2) Verify BARE `creatorsignal-mcp` launches real MCP stdio server and lists all 9 tools
         #    (keep stdin open until id=2 arrives to avoid EOF race before tools/list flushes)
         init_req = json.dumps(
             {
@@ -770,7 +784,7 @@ def test_cli_surfaces_registry_metadata_wheel_skills_and_real_stdio_mcp(
                         break
             assert init_resp is not None, f"Missing initialize response; stderr={proc.stderr.read()!r}"
             assert init_resp["result"]["serverInfo"]["name"] == "creatorsignal-mcp"
-            assert init_resp["result"]["serverInfo"]["version"] == "0.1.2"
+            assert init_resp["result"]["serverInfo"]["version"] == "0.1.3"
 
             proc.stdin.write(f"{inited_notif}\n{list_req}\n")
             proc.stdin.flush()
@@ -801,6 +815,7 @@ def test_cli_surfaces_registry_metadata_wheel_skills_and_real_stdio_mcp(
             "create_payment_link",
             "activate_paid_key",
             "get_billing_status",
+            "submit_feedback",
         }
         for t in tools_resp["result"]["tools"]:
             props = t.get("inputSchema", {}).get("properties", {})
@@ -1029,8 +1044,59 @@ def test_phase2_ux_brief_timeout_set_key_429_recovery_tty_skills_and_full_brief_
 def test_claude_plugin_manifest_and_mcp_json() -> None:
     plugin = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
     assert plugin["name"] == "creatorsignal"
-    assert plugin["version"] == "0.1.2"
+    assert plugin["version"] == "0.1.3"
     assert plugin["license"] == "MIT"
     mcp_cfg = json.loads((REPO_ROOT / ".mcp.json").read_text(encoding="utf-8"))
     assert mcp_cfg["mcpServers"]["creatorsignal"]["type"] == "http"
     assert mcp_cfg["mcpServers"]["creatorsignal"]["url"] == "https://creatorsignal-b2a-api.hendrix-ai-dev.workers.dev/mcp"
+
+
+def test_feedback_cli_mcp_and_local_scrubbing(
+    mock_b2a_server: _MockB2AServer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cred_path = tmp_path / "fb_vault" / "credentials.json"
+    monkeypatch.setenv("CREATORSIGNAL_API_URL", mock_b2a_server.base_url)
+    monkeypatch.setenv("CREATORSIGNAL_CREDENTIALS_PATH", str(cred_path))
+    monkeypatch.delenv("CREATORSIGNAL_API_KEY", raising=False)
+
+    rc = b2a_cli.main(
+        [
+            "feedback",
+            "Podcast fallback note at /Users/hendrix/dev with cs_trial_secret1234567890, alice@example.com, 415-555-1234",
+            "--kind",
+            "bug",
+            "--command",
+            "creatorsignal signal @MKBHD",
+            "--error-code",
+            "podcast_empty",
+            "--alias",
+            "bob@example.com",
+        ]
+    )
+    assert rc == 0
+    assert capsys.readouterr().out.strip().startswith("Feedback submitted to CreatorSignal inbox (id: ")
+    sub1 = mock_b2a_server.feedback_submissions[0]
+    assert mock_b2a_server.feedback_auth_headers[0] == ""
+    assert sub1["surface"] == "cli"
+    assert sub1["version"] == "0.1.3"
+    assert "cs_trial_secret1234567890" not in sub1["message"]
+    assert "alice@example.com" not in sub1["message"]
+    assert "/Users/hendrix" not in sub1["message"]
+
+    mcp_res = json.loads(
+        mcp_server.submit_feedback(
+            message="Error via /sse/k/cs_paid_topsecret12345 and C:\\Users\\alice\\repo",
+            kind="error_report",
+            context={"user@example.com": "v1", "__proto__": {"bad": 1}, "user_token": "raw"},
+            idempotency_key="cs_live_secret1234567890",
+        )
+    )
+    assert mcp_res["ok"] is True
+    sub2 = mock_b2a_server.feedback_submissions[-1]
+    assert sub2["idempotency_key"].startswith("h_")
+    assert "cs_live_secret1234567890" not in json.dumps(sub2)
+    assert "__proto__" not in sub2["context"]
+    assert sub2["context"]["user_token"] == "[REDACTED]"

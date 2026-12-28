@@ -1,10 +1,11 @@
-"""CreatorSignal MCP Server exposing 8 cross-silo intelligence & zero-copy-paste billing tools."""
+"""CreatorSignal MCP Server exposing 9 cross-silo intelligence, billing, and feedback tools."""
 
 from __future__ import annotations
 
 import json
+import platform
 import sys
-from typing import Any, Literal, Optional, Sequence
+from typing import Any, Dict, Literal, Optional, Sequence
 
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
@@ -272,6 +273,49 @@ def get_billing_status(check_remote_quota: StrictBool = True) -> str:
         return _dumps({"status": "error", "error": "invalid_request", "message": "check_remote_quota must be a strict boolean."})
     try:
         return _dumps(client.get_billing_status(check_remote_quota=check_remote_quota))
+    except Exception as exc:
+        return _handle_error(exc, client)
+
+
+@mcp.tool(
+    title="Submit Product Feedback or Error Report",
+    annotations=ToolAnnotations(
+        title="Submit Product Feedback or Error Report",
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=True,
+    ),
+)
+def submit_feedback(
+    message: str,
+    kind: Literal["bug", "ux", "feature", "praise", "error_report"] = "bug",
+    author_alias: Optional[str] = None,
+    context: Optional[Dict[str, Any]] = None,
+    idempotency_key: Optional[str] = None,
+) -> str:
+    """Submits user-requested product feedback, UX notes, feature requests, or sanitized error diagnostics to the CreatorSignal engineering inbox. Free ($0, 0 credits); emails, phone numbers, and API keys are automatically redacted."""
+    client = _make_client()
+    merged_ctx: Dict[str, Any] = {}
+    if isinstance(context, dict):
+        merged_ctx.update(context)
+    elif context is not None:
+        return _dumps({"status": "error", "error": "invalid_context", "message": "context must be a JSON object."})
+    if "os" not in merged_ctx and len(merged_ctx) < 19:
+        merged_ctx["os"] = platform.system()
+    if "arch" not in merged_ctx and len(merged_ctx) < 20:
+        merged_ctx["arch"] = platform.machine()
+    try:
+        return _dumps(
+            client.submit_feedback(
+                message=message,
+                kind=kind,
+                surface="mcp",
+                author_alias=author_alias,
+                context=merged_ctx,
+                idempotency_key=idempotency_key,
+            )
+        )
     except Exception as exc:
         return _handle_error(exc, client)
 
